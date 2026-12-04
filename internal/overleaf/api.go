@@ -17,7 +17,7 @@ type API struct {
 	http       *http.Client
 }
 
-// NewAPI returns the client for Overleaf at baseURL (on the Docker network: http://sharelatex).
+// NewAPI returns the client for Overleaf at baseURL (on the Docker network: http://sharelatex:3000, the API process).
 func NewAPI(baseURL, token string, timeout time.Duration) *API {
 	return &API{url: strings.TrimRight(strings.TrimSpace(baseURL), "/"), token: token, http: httpx.NewClient(timeout)}
 }

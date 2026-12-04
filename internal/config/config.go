@@ -44,7 +44,7 @@ type Config struct {
 	// NotifyURL and NotifyToken reach the notification service (NOTIFY_URL, its base URL; NOTIFY_TOKEN, this service's sender token there).
 	NotifyURL   string
 	NotifyToken string
-	// OverleafURL is Overleaf on the Docker network (OVERLEAF_URL, default http://sharelatex) with the fork's cleanup API and its token (CLEANUP_API_TOKEN); OverleafPublicURL is where people open a project (OVERLEAF_PUBLIC_URL, default https://sharelatex.services.dhbw.cloud).
+	// OverleafURL is Overleaf on the Docker network (OVERLEAF_URL, default http://sharelatex:3000: the API process, which serves the private API router with /internal/; nginx on port 80 only reaches the web process) with the fork's cleanup API and its token (CLEANUP_API_TOKEN); OverleafPublicURL is where people open a project (OVERLEAF_PUBLIC_URL, default https://sharelatex.services.dhbw.cloud).
 	OverleafURL       string
 	CleanupAPIToken   string
 	OverleafPublicURL string
@@ -85,7 +85,7 @@ func Load() (Config, error) {
 
 		NotifyURL:                  envconf.String("NOTIFY_URL", ""),
 		NotifyToken:                envconf.String("NOTIFY_TOKEN", ""),
-		OverleafURL:                envconf.String("OVERLEAF_URL", "http://sharelatex"),
+		OverleafURL:                envconf.String("OVERLEAF_URL", "http://sharelatex:3000"),
 		CleanupAPIToken:            envconf.String("CLEANUP_API_TOKEN", ""),
 		OverleafPublicURL:          envconf.String("OVERLEAF_PUBLIC_URL", "https://sharelatex.services.dhbw.cloud"),
 		CleanupDryRun:              envconf.Bool("CLEANUP_DRY_RUN", true),

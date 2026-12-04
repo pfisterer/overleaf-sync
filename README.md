@@ -55,7 +55,7 @@ Needs the fork 6.3.4-dhbw.7 or later with `CLEANUP_API_TOKEN` (same value on bot
 | `HOOK_ACCESS_MAX_AGE` / `HOOK_ACCESS_MIN_REFRESH` / `HOOK_ACCESS_STALE_MAX` | `3m` / `15s` / `15m` | See "Access hook" |
 | `PORTAL_URL` | `https://self-service.dhbw.cloud` | Where a deny links to |
 | `NOTIFY_URL` / `NOTIFY_TOKEN` | — | Notification service (base URL) and this service's sender token; without `NOTIFY_URL` no cleanup |
-| `OVERLEAF_URL` / `CLEANUP_API_TOKEN` | `http://sharelatex` / — | Overleaf on the Docker network and the token of the fork's cleanup API (at least 32 characters) |
+| `OVERLEAF_URL` / `CLEANUP_API_TOKEN` | `http://sharelatex:3000` / — | Overleaf's API process on the Docker network (port 3000 serves the private API router with `/internal/`; nginx on port 80 only reaches the web process, which answers `/internal/` with 403) and the token of the fork's cleanup API (at least 32 characters) |
 | `OVERLEAF_PUBLIC_URL` | `https://sharelatex.services.dhbw.cloud` | Where the warning links a project (`/project/<id>`) |
 | `CLEANUP_DRY_RUN` | `true` | Only count; `false` acts |
 | `CLEANUP_INACTIVE_AFTER` / `CLEANUP_DELETE_AFTER` | `90d` / `90d` | Time without activity before the warning, time after the warning before the deletion (Go duration or days, `90d`; shorter for tests, at least `1m`) |
@@ -69,7 +69,7 @@ Example (Docker Compose, next to Overleaf's service `mongo`):
 
 ```yaml
   overleaf-sync:
-    image: ghcr.io/pfisterer/overleaf-sync:0.5.1
+    image: ghcr.io/pfisterer/overleaf-sync:0.5.2
     restart: always
     depends_on: [mongo]
     environment:
