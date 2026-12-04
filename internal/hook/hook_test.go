@@ -62,8 +62,8 @@ func setup() (*Server, *source, *roles, *clock, *[]string) {
 	c := &clock{t: time.Unix(1_000_000, 0)}
 	allowed := &[]string{}
 	s := &Server{
-		Token: token,
-		Decider: &Decider{Source: src, Roles: &roleprovider.Cached{Next: rp, TTL: time.Minute, Now: c.now}, MaxAge: 3 * time.Minute, MinRefresh: 15 * time.Second, StaleMax: 15 * time.Minute, Now: c.now},
+		Token:     token,
+		Decider:   &Decider{Source: src, Roles: &roleprovider.Cached{Next: rp, TTL: time.Minute, Now: c.now}, MaxAge: 3 * time.Minute, MinRefresh: 15 * time.Second, StaleMax: 15 * time.Minute, Now: c.now},
 		PortalURL: "https://self-service.example",
 		Log:       zap.NewNop().Sugar(),
 		OnAllow:   func(id string) { *allowed = append(*allowed, id) },
