@@ -1,4 +1,4 @@
-// Command overleaf-sync keeps the accounts of an Overleaf instance in line with what the cloud self-service portal grants in LaTeX: os-mgt-api answers per person (root admins, and whoever an auto-approve budget grants LaTeX at once), with the compile time and AI assistant of their most generous budget. Overleaf asks its access hook (HOOK_TOKEN) at login and while a person is active; in the old mode (SUSPEND) everybody else (except Overleaf admins) is suspended instead. Further jobs over the accounts (such as a cleanup of long inactive ones) belong here as further loops next to the full run.
+// Command overleaf-sync connects an Overleaf instance to what the cloud self-service portal grants in LaTeX: os-mgt-api answers per person (root admins, and whoever an auto-approve budget grants LaTeX at once), with the compile time, AI assistant and storage of their most generous budget. Overleaf asks its access hook (HOOK_TOKEN) at login and while a person is active; the answer carries the person's settings, which Overleaf writes to the account itself. A full run over the accounts at start and every SYNC_INTERVAL only reads and counts; further jobs over the accounts (such as a cleanup of long inactive ones) belong there as further runs (package accounts).
 package main
 
 import (
@@ -13,13 +13,12 @@ import (
 	"github.com/pfisterer/cloud-self-service-golib/logging"
 	"github.com/pfisterer/cloud-self-service-golib/loop"
 	"github.com/pfisterer/cloud-self-service-golib/retry"
+	"github.com/pfisterer/overleaf-sync/internal/accounts"
 	"github.com/pfisterer/overleaf-sync/internal/config"
 	"github.com/pfisterer/overleaf-sync/internal/hook"
 	"github.com/pfisterer/overleaf-sync/internal/osmgt"
 	"github.com/pfisterer/overleaf-sync/internal/overleaf"
 	"github.com/pfisterer/overleaf-sync/internal/roleprovider"
-	"github.com/pfisterer/overleaf-sync/internal/syncer"
-	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.uber.org/zap"
@@ -48,11 +47,6 @@ func main() {
 	if err := retry.Do(ctx, retry.Policy{}, func(ctx context.Context) error { return mc.Ping(ctx, nil) }); err != nil {
 		log.Fatalw("MongoDB unreachable", "error", err)
 	}
-	rc := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr, Password: cfg.RedisPassword})
-	defer func() { _ = rc.Close() }()
-	if err := retry.Do(ctx, retry.Policy{}, func(ctx context.Context) error { return rc.Ping(ctx).Err() }); err != nil {
-		log.Fatalw("Redis unreachable", "error", err)
-	}
 
 	source := osmgt.NewHTTP(cfg.OsmgtURL, cfg.OsmgtToken, cfg.HTTPTimeout)
 	rp, err := roleprovider.NewHTTP(cfg.RoleProviderURL, cfg.RoleProviderToken, cfg.HTTPTimeout)
@@ -60,66 +54,30 @@ func main() {
 		log.Fatalw("role provider", "error", err)
 	}
 	roles := &roleprovider.Cached{Next: rp, TTL: time.Minute}
-	store := &overleaf.Mongo{DB: mc.Database(cfg.MongoDB)}
-	s := &syncer.Syncer{
-		Store:    store,
-		Sessions: &overleaf.Sessions{Client: rc, IndividualChannels: cfg.PublishOnIndividualChannels},
-		Access:   source,
-		Roles:    roles,
-		Log:      log,
-		DryRun:   cfg.DryRun,
-		Suspend:  cfg.Suspend,
-		Guard:    syncer.Guard{Fraction: cfg.GuardFraction, Min: cfg.GuardMin},
-	}
+	runner := &accounts.Runner{Store: &overleaf.Mongo{DB: mc.Database(cfg.MongoDB)}, Access: source, Roles: roles, Log: log}
 
-	if cfg.Suspend && cfg.Watch {
-		go watch(ctx, store, s, log)
-	}
 	if cfg.HookToken != "" {
 		h := &hook.Server{
 			Token:     cfg.HookToken,
 			Decider:   &hook.Decider{Source: source, Roles: roles, MaxAge: cfg.HookAccessMaxAge, MinRefresh: cfg.HookAccessMinRefresh, StaleMax: cfg.HookAccessStaleMax},
 			PortalURL: cfg.PortalURL,
 			Log:       log,
-			OnAllow:   func(id string) { s.Soon(ctx, id) },
 		}
 		go serve(ctx, cfg.HookAddr, h.Handler(), log)
 	} else {
 		log.Warn("HOOK_TOKEN not set: no access hook")
 	}
 	loop.Run(ctx, loop.Schedule{Interval: cfg.Interval}, func(ctx context.Context) error {
-		st, err := s.Full(ctx)
-		fields := []any{"dry_run", st.DryRun, "users", st.Users, "admins", st.Admins, "eligible", st.Eligible, "access", st.Access, "no_access", st.NoAccess, "unresolved", st.Unresolved, "unchanged", st.Unchanged, "set_compile_timeout", st.CompileTimeout, "set_ai", st.AI, "suspend", st.Suspend, "unsuspend", st.Unsuspend, "lifted", st.Lifted, "failed", st.Failed, "sessions_closed", st.SessionsClosed}
-		switch {
-		case errors.Is(err, syncer.ErrMassSuspension):
-			return nil // logged as an alarm by the run itself
-		case err != nil:
-			log.Warnw("full run: nothing changed, next try at the next interval", append(fields, "error", err)...)
+		st, err := runner.Full(ctx)
+		fields := []any{"users", st.Users, "admins", st.Admins, "access", st.Access, "no_access", st.NoAccess, "unresolved", st.Unresolved}
+		if err != nil {
+			log.Warnw("full run stopped, next try at the next interval", append(fields, "error", err)...)
 			return nil
 		}
 		log.Infow("full run", fields...)
 		return nil
-	}, loop.Options{Name: "full-sync", Log: log})
+	}, loop.Options{Name: "full-run", Log: log})
 	log.Info("overleaf-sync stopped")
-}
-
-// watch follows the change stream and restarts it after an error; what happens while it is down is covered by the next full run.
-func watch(ctx context.Context, store *overleaf.Mongo, s *syncer.Syncer, log *zap.SugaredLogger) {
-	for ctx.Err() == nil {
-		err := store.Watch(ctx, func(id string) {
-			if err := s.One(ctx, id); err != nil {
-				log.Warnw("account from the change stream left as it is", "user", id, "error", err)
-			}
-		})
-		if ctx.Err() != nil {
-			return
-		}
-		log.Warnw("change stream ended, restarting", "error", err)
-		select {
-		case <-ctx.Done():
-		case <-time.After(10 * time.Second):
-		}
-	}
 }
 
 // serve runs the access hook until ctx ends.

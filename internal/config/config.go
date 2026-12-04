@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strconv"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -16,14 +15,9 @@ import (
 // Config is everything the service is told.
 type Config struct {
 	DevMode bool
-	// MongoURI is Overleaf's database (MONGO_URI); it must reach the replica set's primary, change streams need one. MongoDB is the database of the URI path, default sharelatex (MONGO_DB).
+	// MongoURI is Overleaf's database (MONGO_URI), only read. MongoDB is the database, default sharelatex (MONGO_DB).
 	MongoURI string
 	MongoDB  string
-	// RedisAddr and RedisPassword are Overleaf's Redis, where its sessions live (REDIS_ADDR, REDIS_PASSWORD).
-	RedisAddr     string
-	RedisPassword string
-	// PublishOnIndividualChannels mirrors Overleaf's setting of the same name (PUBLISH_ON_INDIVIDUAL_CHANNELS).
-	PublishOnIndividualChannels bool
 	// OsmgtURL and OsmgtToken ask openstack-management-api what a person may do in Overleaf (OSMGT_URL, OSMGT_TOKEN: a service read token; GET /v1/areas/latex/access).
 	OsmgtURL   string
 	OsmgtToken string
@@ -34,12 +28,6 @@ type Config struct {
 	Interval time.Duration
 	// HTTPTimeout bounds every call of os-mgt-api and the role provider (HTTP_TIMEOUT, default 10s).
 	HTTPTimeout time.Duration
-	// DryRun only counts and logs what would change (DRY_RUN, default true: switching on is a decision, not a default).
-	DryRun bool
-	// Watch follows the change stream of users between full runs (WATCH, default true); only in the suspension mode, without it nothing needs to be handled at once.
-	Watch bool
-	// Suspend is the old mode (SUSPEND, default false): accounts without access are suspended, with the change stream. Off, Overleaf's access hook decides at login (HOOK_TOKEN), and every full run lifts the suspensions this service set.
-	Suspend bool
 	// HookAddr is where the access hook listens (HOOK_ADDR, default :8080); HookToken is the Bearer token Overleaf sends (HOOK_TOKEN); without it the hook is off.
 	HookAddr  string
 	HookToken string
@@ -49,9 +37,6 @@ type Config struct {
 	HookAccessStaleMax   time.Duration
 	// PortalURL is where a deny sends the person (PORTAL_URL, default https://self-service.dhbw.cloud).
 	PortalURL string
-	// GuardFraction and GuardMin: a full run that would suspend more than GuardFraction of the active non-admin accounts and more than GuardMin of them changes nothing (MASS_GUARD_FRACTION, default 0.5; MASS_GUARD_MIN, default 2).
-	GuardFraction float64
-	GuardMin      int
 }
 
 // Load reads the configuration and checks it.
@@ -62,23 +47,16 @@ func Load() (Config, error) {
 		}
 	}
 	c := Config{
-		DevMode:                     envconf.String("API_MODE", "production") == "development",
-		MongoURI:                    envconf.String("MONGO_URI", "mongodb://mongo:27017/?directConnection=true"),
-		MongoDB:                     envconf.String("MONGO_DB", "sharelatex"),
-		RedisAddr:                   envconf.String("REDIS_ADDR", "redis:6379"),
-		RedisPassword:               envconf.String("REDIS_PASSWORD", ""),
-		PublishOnIndividualChannels: envconf.Bool("PUBLISH_ON_INDIVIDUAL_CHANNELS", false),
-		OsmgtURL:                    envconf.String("OSMGT_URL", ""),
-		OsmgtToken:                  envconf.String("OSMGT_TOKEN", ""),
-		RoleProviderURL:             envconf.String("ROLE_PROVIDER_URL", ""),
-		RoleProviderToken:           envconf.String("ROLE_PROVIDER_TOKEN", ""),
-		DryRun:                      envconf.Bool("DRY_RUN", true),
-		Watch:                       envconf.Bool("WATCH", true),
-		Suspend:                     envconf.Bool("SUSPEND", false),
-		HookAddr:                    envconf.String("HOOK_ADDR", ":8080"),
-		HookToken:                   envconf.String("HOOK_TOKEN", ""),
-		PortalURL:                   envconf.String("PORTAL_URL", "https://self-service.dhbw.cloud"),
-		GuardMin:                    envconf.Int("MASS_GUARD_MIN", 2),
+		DevMode:           envconf.String("API_MODE", "production") == "development",
+		MongoURI:          envconf.String("MONGO_URI", "mongodb://mongo:27017/?directConnection=true"),
+		MongoDB:           envconf.String("MONGO_DB", "sharelatex"),
+		OsmgtURL:          envconf.String("OSMGT_URL", ""),
+		OsmgtToken:        envconf.String("OSMGT_TOKEN", ""),
+		RoleProviderURL:   envconf.String("ROLE_PROVIDER_URL", ""),
+		RoleProviderToken: envconf.String("ROLE_PROVIDER_TOKEN", ""),
+		HookAddr:          envconf.String("HOOK_ADDR", ":8080"),
+		HookToken:         envconf.String("HOOK_TOKEN", ""),
+		PortalURL:         envconf.String("PORTAL_URL", "https://self-service.dhbw.cloud"),
 	}
 	var err error
 	if c.Interval, err = duration("SYNC_INTERVAL", 15*time.Minute); err != nil {
@@ -95,9 +73,6 @@ func Load() (Config, error) {
 	}
 	if c.HookAccessStaleMax, err = duration("HOOK_ACCESS_STALE_MAX", 15*time.Minute); err != nil {
 		return c, err
-	}
-	if c.GuardFraction, err = strconv.ParseFloat(envconf.String("MASS_GUARD_FRACTION", "0.5"), 64); err != nil {
-		return c, fmt.Errorf("MASS_GUARD_FRACTION: %w", err)
 	}
 	return c, c.validate()
 }
@@ -125,12 +100,6 @@ func (c Config) validate() error {
 	if c.Interval < time.Minute {
 		errs = append(errs, errors.New("SYNC_INTERVAL must be at least 1m"))
 	}
-	if c.GuardFraction <= 0 || c.GuardFraction > 1 {
-		errs = append(errs, errors.New("MASS_GUARD_FRACTION must be in (0, 1]"))
-	}
-	if c.GuardMin < 0 {
-		errs = append(errs, errors.New("MASS_GUARD_MIN must not be negative"))
-	}
 	if c.HookToken != "" && len(c.HookToken) < 16 {
 		errs = append(errs, errors.New("HOOK_TOKEN must be at least 16 characters"))
 	}
@@ -140,11 +109,10 @@ func (c Config) validate() error {
 // LogFields is the configuration as a startup log line may show it: no secret, no password of a URI.
 func (c Config) LogFields() []any {
 	return []any{
-		"mongo_uri", redact.ConnString(c.MongoURI), "mongo_db", c.MongoDB, "redis_addr", c.RedisAddr, "redis_password", redact.Secret(c.RedisPassword),
+		"mongo_uri", redact.ConnString(c.MongoURI), "mongo_db", c.MongoDB,
 		"osmgt_url", c.OsmgtURL, "osmgt_token", redact.Secret(c.OsmgtToken),
 		"role_provider_url", c.RoleProviderURL, "role_provider_token", redact.Secret(c.RoleProviderToken),
-		"interval", c.Interval.String(), "http_timeout", c.HTTPTimeout.String(), "dry_run", c.DryRun, "watch", c.Watch, "suspend", c.Suspend,
+		"interval", c.Interval.String(), "http_timeout", c.HTTPTimeout.String(),
 		"hook_addr", c.HookAddr, "hook_token", redact.Secret(c.HookToken), "hook_access_max_age", c.HookAccessMaxAge.String(), "portal_url", c.PortalURL,
-		"mass_guard_fraction", c.GuardFraction, "mass_guard_min", c.GuardMin, "publish_on_individual_channels", c.PublishOnIndividualChannels,
 	}
 }

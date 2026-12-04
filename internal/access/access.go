@@ -14,6 +14,8 @@ type Level struct {
 	CompileSeconds int
 	// AI is true when the AI assistant is on (latex-ai).
 	AI bool
+	// StorageMB is how many MB the projects the person owns may hold (latex-storage-mb, the most generous of the person's budgets); 0 means no limit in Overleaf.
+	StorageMB int
 }
 
 // Canonical spells a token the way both sides compare it: trimmed, lower case, and "group:x#member" as plain "group:x" (the role provider's own rule: member is the relation every member holds).

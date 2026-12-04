@@ -56,19 +56,17 @@ type clock struct{ t time.Time }
 
 func (c *clock) now() time.Time { return c.t }
 
-func setup() (*Server, *source, *roles, *clock, *[]string) {
-	src := &source{grants: []osmgt.Grant{{Tokens: []string{"group:kurs", "user:solo@example.org"}, CompileSeconds: 180, AI: true}}}
+func setup() (*Server, *source, *roles, *clock) {
+	src := &source{grants: []osmgt.Grant{{Tokens: []string{"group:kurs", "user:solo@example.org"}, CompileSeconds: 180, AI: true, StorageMB: 1024}}}
 	rp := &roles{table: map[string][]string{"member@example.org": {"user:member@example.org", "group:kurs#member"}}}
 	c := &clock{t: time.Unix(1_000_000, 0)}
-	allowed := &[]string{}
 	s := &Server{
 		Token:     token,
 		Decider:   &Decider{Source: src, Roles: &roleprovider.Cached{Next: rp, TTL: time.Minute, Now: c.now}, MaxAge: 3 * time.Minute, MinRefresh: 15 * time.Second, StaleMax: 15 * time.Minute, Now: c.now},
 		PortalURL: "https://self-service.example",
 		Log:       zap.NewNop().Sugar(),
-		OnAllow:   func(id string) { *allowed = append(*allowed, id) },
 	}
-	return s, src, rp, c, allowed
+	return s, src, rp, c
 }
 
 func post(t *testing.T, s *Server, auth string, body any) (int, Response) {
@@ -86,25 +84,36 @@ func post(t *testing.T, s *Server, auth string, body any) (int, Response) {
 }
 
 func TestAllowWhenTheBudgetsGrantLaTeX(t *testing.T) {
-	s, _, _, _, allowed := setup()
+	s, _, _, _ := setup()
 	code, resp := post(t, s, "Bearer "+token, Request{Email: "Member@Example.org", UserID: "u1", Event: "login"})
 	if code != 200 || resp.Action != "allow" {
 		t.Fatalf("%d %+v", code, resp)
 	}
-	if len(*allowed) != 1 || (*allowed)[0] != "u1" {
-		t.Fatalf("OnAllow got %v", *allowed)
+	if resp.Features == nil || *resp.Features != (Features{CompileTimeout: 180, AIEnabled: true, StorageQuotaMB: 1024}) {
+		t.Fatalf("features %+v", resp.Features)
+	}
+}
+
+func TestAllowCarriesTheFeaturesAsOverleafReadsThem(t *testing.T) {
+	b, _ := json.Marshal(Response{Action: "allow", Features: FeaturesOf(access.Level{Access: true, CompileSeconds: 600, StorageMB: 0})})
+	if got := string(b); got != `{"action":"allow","features":{"compileTimeout":600,"aiEnabled":false,"storageQuotaMB":0}}` {
+		t.Errorf("%s", got)
+	}
+	b, _ = json.Marshal(Deny("https://p"))
+	if strings.Contains(string(b), "features") {
+		t.Errorf("a deny carries features: %s", b)
 	}
 }
 
 func TestAllowByOwnUserTokenWithoutRoleProviderEntry(t *testing.T) {
-	s, _, _, _, _ := setup()
+	s, _, _, _ := setup()
 	if code, resp := post(t, s, "Bearer "+token, Request{Email: "solo@example.org"}); code != 200 || resp.Action != "allow" {
 		t.Fatalf("%d %+v", code, resp)
 	}
 }
 
 func TestDenyWithMessageAndLink(t *testing.T) {
-	s, _, _, _, allowed := setup()
+	s, _, _, _ := setup()
 	code, resp := post(t, s, "Bearer "+token, Request{Email: "test-no-access@example.org", NewUser: true, Event: "login"})
 	if code != 200 || resp.Action != "deny" {
 		t.Fatalf("%d %+v", code, resp)
@@ -115,13 +124,13 @@ func TestDenyWithMessageAndLink(t *testing.T) {
 	if resp.Link == nil || resp.Link.URL != "https://self-service.example" || resp.Link.Label.DE == "" || resp.Link.Label.EN == "" {
 		t.Errorf("link %+v", resp.Link)
 	}
-	if len(*allowed) != 0 {
-		t.Errorf("OnAllow for a deny: %v", *allowed)
+	if resp.Features != nil {
+		t.Errorf("features for a deny: %+v", resp.Features)
 	}
 }
 
 func TestAdminIsAllowedWithoutLookup(t *testing.T) {
-	s, src, rp, _, _ := setup()
+	s, src, rp, _ := setup()
 	if code, resp := post(t, s, "Bearer "+token, Request{Email: "root@example.org", Admin: true}); code != 200 || resp.Action != "allow" {
 		t.Fatalf("%d %+v", code, resp)
 	}
@@ -131,7 +140,7 @@ func TestAdminIsAllowedWithoutLookup(t *testing.T) {
 }
 
 func TestWrongOrMissingTokenIs401(t *testing.T) {
-	s, src, _, _, _ := setup()
+	s, src, _, _ := setup()
 	for _, auth := range []string{"", "Bearer wrong", "Basic " + token, token} {
 		if code, _ := post(t, s, auth, Request{Email: "member@example.org"}); code != http.StatusUnauthorized {
 			t.Errorf("auth %q: %d, want 401", auth, code)
@@ -147,7 +156,7 @@ func TestWrongOrMissingTokenIs401(t *testing.T) {
 }
 
 func TestBadRequests(t *testing.T) {
-	s, _, _, _, _ := setup()
+	s, _, _, _ := setup()
 	if code, _ := post(t, s, "Bearer "+token, Request{}); code != http.StatusBadRequest {
 		t.Errorf("without email: %d", code)
 	}
@@ -167,7 +176,7 @@ func TestBadRequests(t *testing.T) {
 }
 
 func TestUnknownAccessIsAnErrorNeverADeny(t *testing.T) {
-	s, src, _, _, _ := setup()
+	s, src, _, _ := setup()
 	src.err = errors.New("os-mgt-api down")
 	code, resp := post(t, s, "Bearer "+token, Request{Email: "member@example.org"})
 	if code != http.StatusServiceUnavailable || resp.Action == "deny" {
@@ -176,7 +185,7 @@ func TestUnknownAccessIsAnErrorNeverADeny(t *testing.T) {
 }
 
 func TestUnknownTokensAreAnErrorNeverADeny(t *testing.T) {
-	s, _, rp, _, _ := setup()
+	s, _, rp, _ := setup()
 	rp.err = errors.New("role provider down")
 	if code, _ := post(t, s, "Bearer "+token, Request{Email: "member@example.org"}); code != http.StatusServiceUnavailable {
 		t.Fatalf("%d, want 503", code)
@@ -184,7 +193,7 @@ func TestUnknownTokensAreAnErrorNeverADeny(t *testing.T) {
 }
 
 func TestAStaleAnswerStillHoldsForAWhile(t *testing.T) {
-	s, src, _, c, _ := setup()
+	s, src, _, c := setup()
 	if code, _ := post(t, s, "Bearer "+token, Request{Email: "member@example.org"}); code != 200 {
 		t.Fatal(code)
 	}
@@ -200,7 +209,7 @@ func TestAStaleAnswerStillHoldsForAWhile(t *testing.T) {
 }
 
 func TestADenyIsAskedAgainSoonWithFreshTokens(t *testing.T) {
-	s, src, rp, c, _ := setup()
+	s, src, rp, c := setup()
 	if _, resp := post(t, s, "Bearer "+token, Request{Email: "new@example.org"}); resp.Action != "deny" {
 		t.Fatalf("%+v", resp)
 	}
@@ -220,7 +229,7 @@ func TestADenyIsAskedAgainSoonWithFreshTokens(t *testing.T) {
 }
 
 func TestAnAllowIsKeptMaxAgeThenAskedAgain(t *testing.T) {
-	s, src, _, c, _ := setup()
+	s, src, _, c := setup()
 	for range 5 {
 		post(t, s, "Bearer "+token, Request{Email: "member@example.org"})
 	}
@@ -238,7 +247,7 @@ func TestAnAllowIsKeptMaxAgeThenAskedAgain(t *testing.T) {
 }
 
 func TestAFailingSourceIsNotHammered(t *testing.T) {
-	s, src, _, _, _ := setup()
+	s, src, _, _ := setup()
 	src.err = errors.New("os-mgt-api down")
 	for range 5 {
 		if code, _ := post(t, s, "Bearer "+token, Request{Email: "member@example.org"}); code != http.StatusServiceUnavailable {
@@ -251,7 +260,7 @@ func TestAFailingSourceIsNotHammered(t *testing.T) {
 }
 
 func TestAnswersArePerPerson(t *testing.T) {
-	s, _, _, _, _ := setup()
+	s, _, _, _ := setup()
 	if _, resp := post(t, s, "Bearer "+token, Request{Email: "member@example.org"}); resp.Action != "allow" {
 		t.Fatalf("%+v", resp)
 	}
@@ -261,7 +270,7 @@ func TestAnswersArePerPerson(t *testing.T) {
 }
 
 func TestHealthz(t *testing.T) {
-	s, _, _, _, _ := setup()
+	s, _, _, _ := setup()
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != 200 {

@@ -52,12 +52,13 @@ func (h *HTTP) Access(ctx context.Context, tokens []string) (access.Level, error
 	return Decode(body)
 }
 
-// Decode turns the endpoint's answer, {"access", "compile_seconds", "ai"}, into a level. An answer without the key access is an error, never a no; with access, compile_seconds must be above 0.
+// Decode turns the endpoint's answer, {"access", "compile_seconds", "ai", "storage_mb"}, into a level. An answer without the key access is an error, never a no; with access, compile_seconds must be above 0.
 func Decode(body []byte) (access.Level, error) {
 	var w struct {
 		Access         *bool `json:"access"`
 		CompileSeconds int   `json:"compile_seconds"`
 		AI             bool  `json:"ai"`
+		StorageMB      int   `json:"storage_mb"`
 	}
 	if err := json.Unmarshal(body, &w); err != nil {
 		return access.Level{}, fmt.Errorf("os-mgt-api: unexpected answer: %w", err)
@@ -71,7 +72,7 @@ func Decode(body []byte) (access.Level, error) {
 	if w.CompileSeconds <= 0 {
 		return access.Level{}, fmt.Errorf("os-mgt-api: access without compile_seconds (%d)", w.CompileSeconds)
 	}
-	return access.Level{Access: true, CompileSeconds: w.CompileSeconds, AI: w.AI}, nil
+	return access.Level{Access: true, CompileSeconds: w.CompileSeconds, AI: w.AI, StorageMB: max(w.StorageMB, 0)}, nil
 }
 
 // Grant is one rule of Static: whoever holds one of Tokens gets the level.
@@ -79,6 +80,7 @@ type Grant struct {
 	Tokens         []string
 	CompileSeconds int
 	AI             bool
+	StorageMB      int
 }
 
 // Static answers from fixed grants, the most generous over those a person matches, for tests.
@@ -100,6 +102,7 @@ func (s Static) Access(_ context.Context, tokens []string) (access.Level, error)
 				l.Access = true
 				l.CompileSeconds = max(l.CompileSeconds, g.CompileSeconds)
 				l.AI = l.AI || g.AI
+				l.StorageMB = max(l.StorageMB, g.StorageMB)
 				break
 			}
 		}

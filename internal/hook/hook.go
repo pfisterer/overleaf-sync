@@ -1,4 +1,4 @@
-// Package hook answers Overleaf's access hook (ACCESS_HOOK_URL of the Ayakaleaf fork): Overleaf asks at login and again while a person is active whether they may use it, and this service answers with os-mgt-api's answer for the person (package osmgt: root admins, and whoever an auto-approve budget of the portal grants LaTeX at once), the same as the full runs. Overleaf keeps the answers and applies its own failure policy when this service answers with an error.
+// Package hook answers Overleaf's access hook (ACCESS_HOOK_URL of the Ayakaleaf fork): Overleaf asks at login and again while a person is active whether they may use it, and this service answers with os-mgt-api's answer for the person (package osmgt: root admins, and whoever an auto-approve budget of the portal grants LaTeX at once): allow with the person's settings (compile time, AI assistant, storage), which Overleaf writes to the account, or deny. Overleaf keeps the answers and applies its own failure policy when this service answers with an error.
 package hook
 
 import (
@@ -43,11 +43,27 @@ type Link struct {
 	Label Text   `json:"label"`
 }
 
-// Response is the answer: allow, or deny with a message and a link.
+// Features are the per-person settings an allow carries; Overleaf writes them to the account (features.compileTimeout, aiFeatures.enabled, features.storageQuotaMB) when they differ, at login and at every recheck.
+type Features struct {
+	// CompileTimeout is the time limit of one compile in seconds (latex-compile-seconds).
+	CompileTimeout int `json:"compileTimeout"`
+	// AIEnabled switches the AI assistant (latex-ai).
+	AIEnabled bool `json:"aiEnabled"`
+	// StorageQuotaMB is how many MB the projects the person owns may hold (latex-storage-mb); 0 means no limit.
+	StorageQuotaMB int `json:"storageQuotaMB"`
+}
+
+// FeaturesOf is what an allow tells Overleaf for a level.
+func FeaturesOf(l access.Level) *Features {
+	return &Features{CompileTimeout: l.CompileSeconds, AIEnabled: l.AI, StorageQuotaMB: l.StorageMB}
+}
+
+// Response is the answer: allow with the person's settings, or deny with a message and a link.
 type Response struct {
-	Action  string `json:"action"`
-	Message *Text  `json:"message,omitempty"`
-	Link    *Link  `json:"link,omitempty"`
+	Action   string    `json:"action"`
+	Features *Features `json:"features,omitempty"`
+	Message  *Text     `json:"message,omitempty"`
+	Link     *Link     `json:"link,omitempty"`
 }
 
 // Deny builds the answer for a person without access, linking to the portal at portalURL.
@@ -168,8 +184,6 @@ type Server struct {
 	Decider   *Decider
 	PortalURL string
 	Log       *zap.SugaredLogger
-	// OnAllow is called with the Overleaf user id of every person let in, when Overleaf sends one (e.g. to set their features soon).
-	OnAllow func(userID string)
 	// MaxBody bounds the request body.
 	MaxBody int64
 }
@@ -212,7 +226,7 @@ func (s *Server) access(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
 	if req.Admin {
-		// Overleaf does not ask for admins; should it, they keep access
+		// Overleaf does not ask for admins; should it, they keep access and their settings
 		writeJSON(w, http.StatusOK, Response{Action: "allow"})
 		return
 	}
@@ -236,9 +250,6 @@ func (s *Server) access(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, Deny(s.PortalURL))
 		return
 	}
-	s.Log.Debugw("access hook: allow", "user", req.UserID, "event", req.Event, "compile_seconds", lvl.CompileSeconds, "ai", lvl.AI)
-	if s.OnAllow != nil && req.UserID != "" {
-		s.OnAllow(req.UserID)
-	}
-	writeJSON(w, http.StatusOK, Response{Action: "allow"})
+	s.Log.Debugw("access hook: allow", "user", req.UserID, "event", req.Event, "compile_seconds", lvl.CompileSeconds, "ai", lvl.AI, "storage_mb", lvl.StorageMB)
+	writeJSON(w, http.StatusOK, Response{Action: "allow", Features: FeaturesOf(lvl)})
 }

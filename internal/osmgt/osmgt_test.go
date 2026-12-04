@@ -18,6 +18,9 @@ func TestDecode(t *testing.T) {
 		err  bool
 	}{
 		{`{"access":true,"compile_seconds":600,"ai":true}`, access.Level{Access: true, CompileSeconds: 600, AI: true}, false},
+		{`{"access":true,"compile_seconds":600,"ai":true,"storage_mb":10240}`, access.Level{Access: true, CompileSeconds: 600, AI: true, StorageMB: 10240}, false},
+		{`{"access":true,"compile_seconds":180,"ai":false,"storage_mb":-5}`, access.Level{Access: true, CompileSeconds: 180}, false},
+		{`{"access":false,"compile_seconds":0,"ai":false,"storage_mb":0}`, access.Level{}, false},
 		{`{"access":true,"compile_seconds":180,"ai":false}`, access.Level{Access: true, CompileSeconds: 180}, false},
 		{`{"access":false,"compile_seconds":0,"ai":false}`, access.Level{}, false},
 		{`{"access":true,"compile_seconds":0}`, access.Level{}, true},
