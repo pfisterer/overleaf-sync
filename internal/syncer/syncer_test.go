@@ -86,7 +86,7 @@ func (f *fakeSessions) Close(_ context.Context, id string, _ []string) (int, err
 
 func newSyncer(store *fakeStore, ps projects.Source, rp roleprovider.Resolver) (*Syncer, *fakeSessions) {
 	sess := &fakeSessions{}
-	return &Syncer{Store: store, Sessions: sess, Projects: ps, Roles: rp, Log: zap.NewNop().Sugar(), Guard: Guard{Fraction: 0.5, Min: 2}, ProjectsMaxAge: time.Minute}, sess
+	return &Syncer{Store: store, Sessions: sess, Projects: ps, Roles: rp, Log: zap.NewNop().Sugar(), Suspend: true, Guard: Guard{Fraction: 0.5, Min: 2}, ProjectsMaxAge: time.Minute}, sess
 }
 
 func user(id string) User {

@@ -89,6 +89,15 @@ func (c *Cached) Tokens(ctx context.Context, email string) ([]string, error) {
 	return tokens, nil
 }
 
+// Fresh asks the role provider again, past the cache, and keeps the answer: for a person who has no access by the cached tokens, but may have just joined a group.
+func (c *Cached) Fresh(ctx context.Context, email string) ([]string, error) {
+	key := strings.ToLower(strings.TrimSpace(email))
+	c.mu.Lock()
+	delete(c.entries, key)
+	c.mu.Unlock()
+	return c.Tokens(ctx, key)
+}
+
 // Forget empties the cache; a full run starts from fresh answers.
 func (c *Cached) Forget() {
 	c.mu.Lock()

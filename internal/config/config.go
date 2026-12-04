@@ -37,8 +37,19 @@ type Config struct {
 	HTTPTimeout time.Duration
 	// DryRun only counts and logs what would change (DRY_RUN, default true: switching on is a decision, not a default).
 	DryRun bool
-	// Watch follows the change stream of users between full runs (WATCH, default true).
+	// Watch follows the change stream of users between full runs (WATCH, default true); only in the suspension mode, without it nothing needs to be handled at once.
 	Watch bool
+	// Suspend is the old mode (SUSPEND, default false): accounts without a LaTeX project are suspended, with the change stream. Off, Overleaf's access hook decides at login (HOOK_TOKEN), and every full run lifts the suspensions this service set.
+	Suspend bool
+	// HookAddr is where the access hook listens (HOOK_ADDR, default :8080); HookToken is the Bearer token Overleaf sends (HOOK_TOKEN); without it the hook is off.
+	HookAddr  string
+	HookToken string
+	// HookProjectsMaxAge is how long the hook keeps the project list (HOOK_PROJECTS_MAX_AGE, default 3m); a person without access by it makes it read again, at most every HOOK_PROJECTS_MIN_REFRESH (default 15s). When os-mgt-api fails, a list younger than HOOK_PROJECTS_STALE_MAX (default 15m) still answers.
+	HookProjectsMaxAge     time.Duration
+	HookProjectsMinRefresh time.Duration
+	HookProjectsStaleMax   time.Duration
+	// PortalURL is where a deny sends the person (PORTAL_URL, default https://self-service.dhbw.cloud).
+	PortalURL string
 	// GuardFraction and GuardMin: a full run that would suspend more than GuardFraction of the active non-admin accounts and more than GuardMin of them changes nothing (MASS_GUARD_FRACTION, default 0.5; MASS_GUARD_MIN, default 2).
 	GuardFraction float64
 	GuardMin      int
@@ -65,6 +76,10 @@ func Load() (Config, error) {
 		RoleProviderToken:           envconf.String("ROLE_PROVIDER_TOKEN", ""),
 		DryRun:                      envconf.Bool("DRY_RUN", true),
 		Watch:                       envconf.Bool("WATCH", true),
+		Suspend:                     envconf.Bool("SUSPEND", false),
+		HookAddr:                    envconf.String("HOOK_ADDR", ":8080"),
+		HookToken:                   envconf.String("HOOK_TOKEN", ""),
+		PortalURL:                   envconf.String("PORTAL_URL", "https://self-service.dhbw.cloud"),
 		GuardMin:                    envconf.Int("MASS_GUARD_MIN", 2),
 	}
 	var err error
@@ -72,6 +87,15 @@ func Load() (Config, error) {
 		return c, err
 	}
 	if c.HTTPTimeout, err = duration("HTTP_TIMEOUT", 10*time.Second); err != nil {
+		return c, err
+	}
+	if c.HookProjectsMaxAge, err = duration("HOOK_PROJECTS_MAX_AGE", 3*time.Minute); err != nil {
+		return c, err
+	}
+	if c.HookProjectsMinRefresh, err = duration("HOOK_PROJECTS_MIN_REFRESH", 15*time.Second); err != nil {
+		return c, err
+	}
+	if c.HookProjectsStaleMax, err = duration("HOOK_PROJECTS_STALE_MAX", 15*time.Minute); err != nil {
 		return c, err
 	}
 	if c.GuardFraction, err = strconv.ParseFloat(envconf.String("MASS_GUARD_FRACTION", "0.5"), 64); err != nil {
@@ -109,6 +133,9 @@ func (c Config) validate() error {
 	if c.GuardMin < 0 {
 		errs = append(errs, errors.New("MASS_GUARD_MIN must not be negative"))
 	}
+	if c.HookToken != "" && len(c.HookToken) < 16 {
+		errs = append(errs, errors.New("HOOK_TOKEN must be at least 16 characters"))
+	}
 	return errors.Join(errs...)
 }
 
@@ -118,7 +145,8 @@ func (c Config) LogFields() []any {
 		"mongo_uri", redact.ConnString(c.MongoURI), "mongo_db", c.MongoDB, "redis_addr", c.RedisAddr, "redis_password", redact.Secret(c.RedisPassword),
 		"osmgt_url", c.OsmgtURL, "osmgt_token", redact.Secret(c.OsmgtToken), "projects_file", c.ProjectsFile,
 		"role_provider_url", c.RoleProviderURL, "role_provider_token", redact.Secret(c.RoleProviderToken),
-		"interval", c.Interval.String(), "http_timeout", c.HTTPTimeout.String(), "dry_run", c.DryRun, "watch", c.Watch,
+		"interval", c.Interval.String(), "http_timeout", c.HTTPTimeout.String(), "dry_run", c.DryRun, "watch", c.Watch, "suspend", c.Suspend,
+		"hook_addr", c.HookAddr, "hook_token", redact.Secret(c.HookToken), "hook_projects_max_age", c.HookProjectsMaxAge.String(), "portal_url", c.PortalURL,
 		"mass_guard_fraction", c.GuardFraction, "mass_guard_min", c.GuardMin, "publish_on_individual_channels", c.PublishOnIndividualChannels,
 	}
 }

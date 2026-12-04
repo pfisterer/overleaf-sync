@@ -57,3 +57,13 @@ func Decide(u User, l access.Level) Change {
 	}
 	return c
 }
+
+// DecideFeatures is the rule without suspensions (SUSPEND off, the access hook decides who may log in): the compile time and the AI assistant follow the level of a person with access; nothing else changes. Lifting this service's own suspensions is LiftOwn's job.
+func DecideFeatures(u User, l access.Level) Change {
+	c := Decide(u, l)
+	c.Suspend, c.Unsuspend = false, false
+	if !l.Access {
+		return Change{}
+	}
+	return c
+}

@@ -1,8 +1,23 @@
 # overleaf-sync
 
-Keeps the accounts of an Overleaf instance (Community Edition or a derivative such as Ayakaleaf) in line with the LaTeX projects of the cloud self-service platform: whoever is a member of an active LaTeX project may use Overleaf, with the compile time and the AI assistant their projects grant; everybody else is suspended. Overleaf admins are never suspended.
+Keeps the accounts of an Overleaf instance (Community Edition or a derivative such as Ayakaleaf) in line with the LaTeX projects of the cloud self-service platform: whoever is a member of an active LaTeX project may use Overleaf, with the compile time and the AI assistant their projects grant.
+
+Who may log in is decided by Overleaf's **access hook** (`ACCESS_HOOK_URL` of the [Ayakaleaf fork](https://github.com/pfisterer/ayakaleaf-pro), module `access-hook`), which this service answers: Overleaf asks at login and again while a person is active, and shows a person without a LaTeX project a hint with a link to the self-service. The older **suspension mode** (`SUSPEND=true`), for an Overleaf without that hook, suspends everybody else instead (Overleaf admins never).
 
 It runs next to Overleaf (for example as one more service in its Docker Compose stack), with access to Overleaf's MongoDB and Redis, and needs no change to Overleaf itself: it writes exactly the fields Overleaf already evaluates.
+
+## Access hook
+
+`POST /v1/access` with `Authorization: Bearer <HOOK_TOKEN>` and `{"email", "sub", "user_id", "new_user", "admin", "event"}` answers:
+
+- `{"action": "allow"}` for a member of an active LaTeX project (the same rule as below) and for `admin: true`;
+- `{"action": "deny", "message": {"de", "en"}, "link": {"url": PORTAL_URL, "label": {"de", "en"}}}` for anybody else: no access to LaTeX yet, access comes with a LaTeX project in the self-service (course, supervision or budget), then log in again;
+- `401` for a wrong or missing token, `400` for a request without an email;
+- `503` when the project list or the person's tokens cannot be read: unknown is never "no", Overleaf then applies its own failure policy (the last decision holds).
+
+The project list is kept `HOOK_PROJECTS_MAX_AGE` (3 minutes). For a person without access by the kept list and tokens, both are read again at once (the list at most every `HOOK_PROJECTS_MIN_REFRESH`, 15 s), so that someone who just got a project gets in. When os-mgt-api fails, a list younger than `HOOK_PROJECTS_STALE_MAX` (15 minutes) still answers. For every person let in with a `user_id`, their account is compared soon (at most every 10 minutes), so the compile time and AI assistant of a new account do not wait for the next full run. `GET /healthz` answers `ok`.
+
+Without `SUSPEND` the service suspends nobody and follows no change stream; every full run (the first at start) lifts all suspensions it set itself (marked `overleafSync.suspendedAt`) and only those, even when the project list cannot be read. Further jobs over the accounts, such as a cleanup of long inactive ones, belong in this service as further loops next to the full run.
 
 ## How it decides
 
@@ -18,7 +33,7 @@ What is written:
 |---|---|
 | Access | `features.compileTimeout` = compile time, `aiFeatures.enabled` = AI assistant; a suspension this service set is lifted (`suspended: false`) |
 | No access, Overleaf admin (`isAdmin: true`) | nothing (a suspension this service set earlier is lifted) |
-| No access, anybody else | `suspended: true`, the person's web sessions in Redis are deleted and their open editors disconnected |
+| No access, anybody else | with `SUSPEND`: `suspended: true`, the person's web sessions in Redis are deleted and their open editors disconnected; without: nothing (the access hook refuses the login) |
 
 Notes on Overleaf's side, as found in its code:
 
@@ -32,7 +47,7 @@ Notes on Overleaf's side, as found in its code:
 ## When it runs
 
 - A full run over all accounts at start and every `SYNC_INTERVAL` (15 minutes).
-- In between, MongoDB's change stream on `users`: a new account, or a change to its address, admin flag, suspension or features, is handled at once. Change streams need a replica set; a single-member one is enough (Overleaf's own toolkit runs MongoDB that way).
+- With `SUSPEND`, in between, MongoDB's change stream on `users`: a new account, or a change to its address, admin flag, suspension or features, is handled at once. Change streams need a replica set; a single-member one is enough (Overleaf's own toolkit runs MongoDB that way).
 
 ## What it never does
 
@@ -56,7 +71,12 @@ The log says per run only counts (`users`, `admins`, `access`, `no_access`, `unr
 | `SYNC_INTERVAL` | `15m` | Time between full runs (Go duration, at least 1m) |
 | `HTTP_TIMEOUT` | `10s` | Time limit of every call of os-mgt-api and the role provider |
 | `DRY_RUN` | `true` | Only count and log |
-| `WATCH` | `true` | Follow the change stream between full runs |
+| `SUSPEND` | `false` | Old suspension mode: suspend accounts without access (with the change stream). Off: the access hook decides, the service lifts its own suspensions |
+| `WATCH` | `true` | Follow the change stream between full runs (only with `SUSPEND`) |
+| `HOOK_TOKEN` | empty | Bearer token of the access hook (at least 16 characters); empty: no hook |
+| `HOOK_ADDR` | `:8080` | Where the access hook listens |
+| `HOOK_PROJECTS_MAX_AGE` / `HOOK_PROJECTS_MIN_REFRESH` / `HOOK_PROJECTS_STALE_MAX` | `3m` / `15s` / `15m` | See "Access hook" |
+| `PORTAL_URL` | `https://self-service.dhbw.cloud` | Where a deny links to |
 | `MASS_GUARD_FRACTION` / `MASS_GUARD_MIN` | `0.5` / `2` | See "What it never does" |
 | `API_MODE` | `production` | `development`: coloured debug log (shows every would-be change of a dry run) |
 
@@ -64,20 +84,20 @@ Example (Docker Compose, next to Overleaf's services `mongo` and `redis`):
 
 ```yaml
   overleaf-sync:
-    image: ghcr.io/pfisterer/overleaf-sync:0.1.0
+    image: ghcr.io/pfisterer/overleaf-sync:0.2.0
     restart: always
     depends_on: [mongo, redis]
     environment:
       OSMGT_URL: https://os-mgt-api.example.org
       ROLE_PROVIDER_URL: https://role-provider.example.org
       DRY_RUN: "true"
-    env_file: [overleaf-sync.env]   # OSMGT_TOKEN, ROLE_PROVIDER_TOKEN
+    env_file: [overleaf-sync.env]   # OSMGT_TOKEN, ROLE_PROVIDER_TOKEN, HOOK_TOKEN
 ```
 
 ## Development
 
 ```
-make test     # unit tests (decision, levels, fail-safe, guard, Mongo filters, Redis sessions)
+make test     # unit tests (decision, levels, fail-safe, guard, lifting, access hook, Mongo filters, Redis sessions)
 make build    # ./tmp/build/overleaf-sync
 make publish  # image for linux/amd64 to ghcr.io/pfisterer/overleaf-sync:<VERSION>
 ```

@@ -57,7 +57,9 @@ type Stats struct {
 	CompileTimeout, AI, Suspend, Unsuspend      int
 	Unchanged, Failed, SessionsClosed           int
 	Projects                                    int
-	DryRun, Aborted                             bool
+	// Lifted counts the suspensions of this service lifted because SUSPEND is off.
+	Lifted          int
+	DryRun, Aborted bool
 }
 
 // Syncer holds the sources and the state between runs. Full runs and single accounts are serialised by one mutex: the service is small, and two writers to one account would only race.
@@ -68,7 +70,9 @@ type Syncer struct {
 	Roles    roleprovider.Resolver
 	Log      *zap.SugaredLogger
 	DryRun   bool
-	Guard    Guard
+	// Suspend is the old mode (SUSPEND): accounts without access are suspended. Off, the access hook of Overleaf decides who may log in, this service only sets the features and lifts the suspensions it set itself.
+	Suspend bool
+	Guard   Guard
 	// ProjectsMaxAge is how old the project list may be for a single account; older, it is read again (and the account skipped if that fails).
 	ProjectsMaxAge time.Duration
 	Now            func() time.Time
@@ -76,6 +80,10 @@ type Syncer struct {
 	mu         sync.Mutex
 	projects   []access.Project
 	projectsAt time.Time
+	// SoonEvery bounds Soon per account (default 10m).
+	SoonEvery time.Duration
+	soonMu    sync.Mutex
+	soon      map[string]time.Time
 	// eventBudget is set by every full run that passed the guard; until the first one, the change stream suspends nobody.
 	eventBudget      int
 	eventSuspensions int
@@ -102,17 +110,21 @@ func (s *Syncer) Full(ctx context.Context) (Stats, error) {
 	if c, ok := s.Roles.(*roleprovider.Cached); ok {
 		c.Forget()
 	}
-	list, err := s.Projects.ActiveLatexProjects(ctx)
-	if err != nil {
-		return st, fmt.Errorf("LaTeX projects unknown, nothing changed: %w", err)
-	}
-	s.projects, s.projectsAt = list, s.now()
-	st.Projects = len(list)
 	users, err := s.Store.Users(ctx)
 	if err != nil {
 		return st, fmt.Errorf("accounts unreadable, nothing changed: %w", err)
 	}
 	st.Users = len(users)
+	if !s.Suspend {
+		// needs no project list: works while os-mgt-api is down
+		users = s.liftOwn(ctx, users, &st)
+	}
+	list, err := s.Projects.ActiveLatexProjects(ctx)
+	if err != nil {
+		return st, fmt.Errorf("LaTeX projects unknown, nothing else changed: %w", err)
+	}
+	s.projects, s.projectsAt = list, s.now()
+	st.Projects = len(list)
 	var plan []planned
 	for _, u := range users {
 		if u.IsAdmin {
@@ -131,7 +143,7 @@ func (s *Syncer) Full(ctx context.Context) (Stats, error) {
 		} else {
 			st.NoAccess++
 		}
-		c := Decide(u, lvl)
+		c := s.decide(u, lvl)
 		if c.Empty() {
 			st.Unchanged++
 			continue
@@ -176,7 +188,7 @@ func (s *Syncer) One(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("tokens unknown, account left as it is: %w", err)
 	}
-	c := Decide(u, lvl)
+	c := s.decide(u, lvl)
 	if c.Empty() {
 		return nil
 	}
@@ -190,6 +202,65 @@ func (s *Syncer) One(ctx context.Context, id string) error {
 	var st Stats
 	s.apply(ctx, planned{user: u, level: lvl, change: c}, &st)
 	return nil
+}
+
+func (s *Syncer) decide(u User, l access.Level) Change {
+	if s.Suspend {
+		return Decide(u, l)
+	}
+	return DecideFeatures(u, l)
+}
+
+// liftOwn lifts every suspension this service set (overleafSync.suspendedAt), and only those: with SUSPEND off, nobody stays suspended by it. A suspension an admin set stays. It returns users with the lifted accounts marked active.
+func (s *Syncer) liftOwn(ctx context.Context, users []User, st *Stats) []User {
+	out := make([]User, len(users))
+	copy(out, users)
+	for i, u := range out {
+		if !u.Suspended || !u.SuspendedBySync {
+			continue
+		}
+		before := st.Unsuspend
+		s.apply(ctx, planned{user: u, change: Change{Unsuspend: true}}, st)
+		if st.Unsuspend > before {
+			st.Lifted++
+			if !s.DryRun {
+				out[i].Suspended, out[i].SuspendedBySync = false, false
+			}
+		}
+	}
+	return out
+}
+
+// Soon compares one account in the background, at most once per SoonEvery for the same account: the access hook calls it for a person it let in, so that the features of a new account need not wait for the next full run (without the change stream).
+func (s *Syncer) Soon(ctx context.Context, id string) {
+	if id == "" {
+		return
+	}
+	every := s.SoonEvery
+	if every <= 0 {
+		every = 10 * time.Minute
+	}
+	now := s.now()
+	s.soonMu.Lock()
+	if s.soon == nil {
+		s.soon = map[string]time.Time{}
+	}
+	if last, ok := s.soon[id]; ok && now.Sub(last) < every {
+		s.soonMu.Unlock()
+		return
+	}
+	for k, t := range s.soon {
+		if now.Sub(t) >= every {
+			delete(s.soon, k)
+		}
+	}
+	s.soon[id] = now
+	s.soonMu.Unlock()
+	go func() {
+		if err := s.One(ctx, id); err != nil {
+			s.Log.Debugw("account after access hook left as it is", "user", id, "error", err)
+		}
+	}()
 }
 
 func (s *Syncer) level(ctx context.Context, u User) (access.Level, error) {

@@ -30,5 +30,6 @@ COPY --from=builder /app/tmp/build/overleaf-sync /app/
 
 # Non-root, numeric so a runtime can enforce it without resolving names. Nothing is written at runtime.
 USER 65532:65532
+EXPOSE 8080
 
 CMD ["./overleaf-sync"]
