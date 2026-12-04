@@ -3,6 +3,8 @@ package accounts
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -338,5 +340,19 @@ func TestAccountsStopWhenTheAccessRouteIsDown(t *testing.T) {
 	}
 	if len(e.ol.usersDeleted) != 0 {
 		t.Fatal("deleted without knowing access")
+	}
+}
+
+func TestMetrics(t *testing.T) {
+	m := NewMetrics()
+	m.Observe(CleanupStats{Warned: 2, Deleted: 1, Reset: 1, AccountsDeleted: 3}, false, nil, now)
+	m.Observe(CleanupStats{Warned: 5}, true, nil, now)
+	rec := httptest.NewRecorder()
+	m.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{`overleaf_sync_cleanup_actions_total{action="warned"} 2`, `overleaf_sync_cleanup_actions_total{action="accounts_deleted"} 3`, `overleaf_sync_cleanup_last_pass{count="warned"} 5`, "overleaf_sync_cleanup_dry_run 1", "overleaf_sync_cleanup_passes_total 2", "overleaf_sync_cleanup_last_pass_success 1"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q in\n%s", want, body)
+		}
 	}
 }

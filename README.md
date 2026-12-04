@@ -36,6 +36,8 @@ After each successful full run, with `NOTIFY_URL` set (rules decided 04.12.2026)
 - **Accounts:** an account is deleted (`POST /internal/cleanup/users/<id>/delete`, `UserDeleter.deleteUser` without mail) when the person has no access any more (os-mgt-api `GET /v1/areas/latex/access`, as for the hook) and owns no project, counting trashed ones and deleted ones not yet expired; never admins (Overleaf refuses them as well). The first person whose access cannot be read stops the account part of the pass.
 - **Safety:** `CLEANUP_DRY_RUN` (default `true`) only counts and logs. Nothing happens in a pass unless Overleaf's database and the notification service (`GET /healthz`) both answered at its start; a failed warning stops the pass. At most `CLEANUP_MAX_WARNINGS` warnings, `CLEANUP_MAX_PROJECT_DELETIONS` project and `CLEANUP_MAX_ACCOUNT_DELETIONS` account deletions per pass; the rest waits. Every pass logs one line `cleanup` with counts only: `projects`, `inactive`, `warned`, `warn_skipped` (no recipient known), `due`, `deleted`, `kept` (warning not taken, or activity at the last moment), `reset`, `accounts_candidates`, `accounts_no_access`, `accounts_deleted`, `access_unknown`, `capped`, `dry_run` (in a dry run the counts say what would have happened).
 
+Metrics (since 0.5.1): `GET /metrics` on `HOOK_ADDR` (Prometheus text, on the Docker network; the port is not published): `overleaf_sync_cleanup_actions_total{action="warned|deleted|reset|accounts_deleted"}` (real actions since the start, dry runs not counted), `overleaf_sync_cleanup_passes_total`, `overleaf_sync_cleanup_failed_passes_total`, `overleaf_sync_cleanup_last_pass_timestamp_seconds`, `overleaf_sync_cleanup_last_pass_success`, `overleaf_sync_cleanup_dry_run` and `overleaf_sync_cleanup_last_pass{count=…}` with the counts of the log line.
+
 Needs the fork 6.3.4-dhbw.7 or later with `CLEANUP_API_TOKEN` (same value on both sides) and a sender token of the notification service (`NOTIFY_TOKEN`, sender name `overleaf-sync`).
 
 ## Configuration
@@ -67,7 +69,7 @@ Example (Docker Compose, next to Overleaf's service `mongo`):
 
 ```yaml
   overleaf-sync:
-    image: ghcr.io/pfisterer/overleaf-sync:0.5.0
+    image: ghcr.io/pfisterer/overleaf-sync:0.5.1
     restart: always
     depends_on: [mongo]
     environment:

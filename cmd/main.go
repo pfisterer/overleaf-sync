@@ -73,6 +73,10 @@ func main() {
 		log.Warn("NOTIFY_URL not set: no cleanup of inactive projects and accounts")
 	}
 
+	// One port for the access hook, /healthz and the cleanup's /metrics (Docker network only).
+	metrics := accounts.NewMetrics()
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", metrics)
 	if cfg.HookToken != "" {
 		h := &hook.Server{
 			Token:     cfg.HookToken,
@@ -80,10 +84,12 @@ func main() {
 			PortalURL: cfg.PortalURL,
 			Log:       log,
 		}
-		go serve(ctx, cfg.HookAddr, h.Handler(), log)
+		mux.Handle("/", h.Handler())
 	} else {
 		log.Warn("HOOK_TOKEN not set: no access hook")
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
 	}
+	go serve(ctx, cfg.HookAddr, mux, log)
 	loop.Run(ctx, loop.Schedule{Interval: cfg.Interval}, func(ctx context.Context) error {
 		st, err := runner.Full(ctx)
 		fields := []any{"users", st.Users, "admins", st.Admins, "access", st.Access, "no_access", st.NoAccess, "unresolved", st.Unresolved}
@@ -94,6 +100,7 @@ func main() {
 		log.Infow("full run", fields...)
 		if cleanup != nil {
 			cst, err := cleanup.Run(ctx)
+			metrics.Observe(cst, cfg.CleanupDryRun, err, time.Now())
 			cfields := append([]any{"dry_run", cfg.CleanupDryRun}, cst.Fields()...)
 			if err != nil {
 				log.Warnw("cleanup stopped, next try at the next interval", append(cfields, "error", err)...)
@@ -115,7 +122,7 @@ func serve(ctx context.Context, addr string, h http.Handler, log *zap.SugaredLog
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	log.Infow("access hook listening", "addr", addr, "path", hook.Path)
+	log.Infow("listening", "addr", addr, "hook", hook.Path, "metrics", "/metrics")
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalw("access hook", "error", err)
 	}
