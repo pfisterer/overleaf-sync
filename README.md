@@ -6,10 +6,11 @@ Since 0.4.0 the service writes no settings to Overleaf: Overleaf asks its **acce
 
 ## Access hook
 
-`POST /v1/access` with `Authorization: Bearer <HOOK_TOKEN>` and `{"email", "sub", "user_id", "new_user", "admin", "event"}` answers:
+`POST /v1/access` with `Authorization: Bearer <HOOK_TOKEN>` and `{"email", "sub", "user_id", "new_user", "admin", "event", "id_token"}` (`id_token` only at `event: "login"`: the person's Keycloak ID token of that login) answers:
 
 - `{"action": "allow", "features": {"compileTimeout": <s>, "aiEnabled": <bool>, "storageQuotaMB": <MB>}}` for a person with access; Overleaf writes them to `features.compileTimeout` (the time limit of a compile, taken from the project owner), `aiFeatures.enabled` and `features.storageQuotaMB` (the storage of the projects the person owns; 0 means no limit);
-- `{"action": "allow"}` without features for `admin: true` (Overleaf does not ask for admins anyway; their settings stay as they are);
+- with `LLM_USER_KEY_URL`, at `event: "login"` with an `id_token`, the allow also carries the person's LLM key, `"ai": {"apiKey": "sk-app-…"}`, or `"ai": {"noQuota": true, "reason": "…"}` when llm-management-api definitely has none for them (no LLM tokens). The key comes from llm-management-api (`POST /v1/apps/overleaf/user-key` with `LLM_APP_TOKEN` and the person's `id_token`, since llm-management-api 0.3.0 required for Overleaf's client), so it is released only against a fresh login of exactly that person; Overleaf keeps it for the person's sessions and never writes it to its database. A recheck carries no key (Overleaf keeps the one it has); when llm-management-api fails, the person is still let in with their features, just without `ai` (Overleaf then asks them to log in again for the AI). Neither the key nor the ID token is logged;
+- `{"action": "allow"}` without features for `admin: true`: Overleaf asks for an admin only at login and only for the key, so the answer is an allow whatever happens, with `ai` as above;
 - `{"action": "deny", "message": {"de", "en"}, "link": {"url": PORTAL_URL, "label": {"de", "en"}}}` for anybody else: no access to LaTeX yet, access comes from a budget in the self-service that grants LaTeX (course or site), no project needed, then log in again;
 - `401` for a wrong or missing token, `400` for a request without an email;
 - `503` when os-mgt-api or the person's tokens cannot be read: unknown is never "no", Overleaf then keeps its last decision and the settings it wrote last.
@@ -54,6 +55,8 @@ Needs the fork 6.3.4-dhbw.7 or later with `CLEANUP_API_TOKEN` (same value on bot
 | `HOOK_ADDR` | `:8080` | Where the access hook listens |
 | `HOOK_ACCESS_MAX_AGE` / `HOOK_ACCESS_MIN_REFRESH` / `HOOK_ACCESS_STALE_MAX` | `3m` / `15s` / `15m` | See "Access hook" |
 | `PORTAL_URL` | `https://self-service.dhbw.cloud` | Where a deny links to |
+| `LLM_USER_KEY_URL` / `LLM_APP_TOKEN` | empty | llm-management-api's user-key endpoint (e.g. `https://llm-api.llm.services.dhbw.cloud/v1/apps/overleaf/user-key`) and Overleaf's app token there (at least 32 characters); both or neither, without them no keys in the answers |
+| `LLM_USER_KEY_TIMEOUT` | `5s` | Time limit of the key call at login; Overleaf's `ACCESS_HOOK_TIMEOUT_MS` must leave room for it and the access decision |
 | `NOTIFY_URL` / `NOTIFY_TOKEN` | — | Notification service (base URL) and this service's sender token; without `NOTIFY_URL` no cleanup |
 | `OVERLEAF_URL` / `CLEANUP_API_TOKEN` | `http://sharelatex:3000` / — | Overleaf's API process on the Docker network (port 3000 serves the private API router with `/internal/`; nginx on port 80 only reaches the web process, which answers `/internal/` with 403) and the token of the fork's cleanup API (at least 32 characters) |
 | `OVERLEAF_PUBLIC_URL` | `https://sharelatex.services.dhbw.cloud` | Where the warning links a project (`/project/<id>`) |
@@ -75,13 +78,13 @@ Example (Docker Compose, next to Overleaf's service `mongo`):
     environment:
       OSMGT_URL: https://os-mgt-api.example.org
       ROLE_PROVIDER_URL: https://role-provider.example.org
-    env_file: [overleaf-sync.env]   # OSMGT_TOKEN, ROLE_PROVIDER_TOKEN, HOOK_TOKEN, NOTIFY_URL, NOTIFY_TOKEN, CLEANUP_API_TOKEN
+    env_file: [overleaf-sync.env]   # OSMGT_TOKEN, ROLE_PROVIDER_TOKEN, HOOK_TOKEN, NOTIFY_URL, NOTIFY_TOKEN, CLEANUP_API_TOKEN, LLM_USER_KEY_URL, LLM_APP_TOKEN
 ```
 
 ## Development
 
 ```
-make test     # unit tests (os-mgt-api client, access hook with its cache and features, full run, cleanup, cleanup API client)
+make test     # unit tests (os-mgt-api client, access hook with its cache, features and LLM keys, llm-management-api client, full run, cleanup, cleanup API client)
 make build    # ./tmp/build/overleaf-sync
 make publish  # image for linux/amd64 to ghcr.io/pfisterer/overleaf-sync:<VERSION>
 ```

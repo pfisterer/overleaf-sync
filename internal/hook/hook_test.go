@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,9 +13,11 @@ import (
 	"time"
 
 	"github.com/pfisterer/overleaf-sync/internal/access"
+	"github.com/pfisterer/overleaf-sync/internal/llmkey"
 	"github.com/pfisterer/overleaf-sync/internal/osmgt"
 	"github.com/pfisterer/overleaf-sync/internal/roleprovider"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 const token = "0123456789abcdef-test"
@@ -276,4 +279,109 @@ func TestHealthz(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatal(rec.Code)
 	}
+}
+
+// keys is llm-management-api's user-key answer: a key per e-mail, or an error; it records what it was asked with.
+type keys struct {
+	mu    sync.Mutex
+	byKey map[string]string
+	err   error
+	asked []string
+}
+
+func (k *keys) UserKey(_ context.Context, email, sub, idToken string) (llmkey.Result, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.asked = append(k.asked, email+"|"+sub+"|"+idToken)
+	if k.err != nil {
+		return llmkey.Result{}, k.err
+	}
+	if key := k.byKey[email]; key != "" {
+		return llmkey.Result{Key: key}, nil
+	}
+	return llmkey.Result{Reason: "no project with LLM tokens"}, nil
+}
+
+const idToken = "eyJhbGciOiJSUzI1NiJ9.secret-claims.secret-signature"
+
+func withKeys(s *Server) (*keys, *observer.ObservedLogs) {
+	k := &keys{byKey: map[string]string{"member@example.org": "sk-app-member", "admin@example.org": "sk-app-admin"}}
+	core, logs := observer.New(zap.DebugLevel)
+	s.Keys, s.Log = k, zap.New(core).Sugar()
+	return k, logs
+}
+
+// The key never reaches the log, nor does the ID token.
+func assertNoSecretsLogged(t *testing.T, logs *observer.ObservedLogs) {
+	t.Helper()
+	for _, e := range logs.All() {
+		line := e.Message
+		for k, v := range e.ContextMap() {
+			line += " " + k + "=" + fmt.Sprint(v)
+		}
+		if strings.Contains(line, "sk-app-") || strings.Contains(line, "secret-claims") || strings.Contains(line, "secret-signature") {
+			t.Fatalf("a secret was logged: %s", line)
+		}
+	}
+}
+
+// At login with an ID token the allow carries the person's LLM key, fetched with their token; without a token, at a recheck or on a deny, no key and llm-management-api is not asked.
+func TestLoginAllowCarriesTheLLMKey(t *testing.T) {
+	s, _, _, _ := setup()
+	k, logs := withKeys(s)
+	code, resp := post(t, s, "Bearer "+token, Request{Email: "Member@Example.org", Sub: "s-1", UserID: "u1", Event: "login", IDToken: idToken})
+	if code != 200 || resp.Action != "allow" || resp.Features == nil || resp.AI == nil || resp.AI.APIKey != "sk-app-member" || resp.AI.NoQuota {
+		t.Fatalf("%d %+v %+v", code, resp, resp.AI)
+	}
+	if len(k.asked) != 1 || k.asked[0] != "member@example.org|s-1|"+idToken {
+		t.Fatalf("asked %v", k.asked)
+	}
+	for name, req := range map[string]Request{
+		"recheck":             {Email: "member@example.org", Sub: "s-1", UserID: "u1", Event: "recheck", IDToken: idToken},
+		"login without token": {Email: "member@example.org", Sub: "s-1", UserID: "u1", Event: "login"},
+		"deny":                {Email: "stranger@example.org", Sub: "s-9", Event: "login", IDToken: idToken},
+	} {
+		if _, resp := post(t, s, "Bearer "+token, req); resp.AI != nil {
+			t.Errorf("%s: %+v", name, resp.AI)
+		}
+	}
+	if len(k.asked) != 1 {
+		t.Fatalf("asked %v", k.asked)
+	}
+	assertNoSecretsLogged(t, logs)
+}
+
+// A person without LLM tokens is told so (the reason goes with it); when llm-management-api fails, the person is still let in with their settings, just without a key.
+func TestLoginWithoutKey(t *testing.T) {
+	s, src, _, _ := setup()
+	src.grants = append(src.grants, osmgt.Grant{Tokens: []string{"user:solo@example.org"}, CompileSeconds: 60})
+	k, logs := withKeys(s)
+	_, resp := post(t, s, "Bearer "+token, Request{Email: "solo@example.org", Event: "login", IDToken: idToken})
+	if resp.Action != "allow" || resp.AI == nil || resp.AI.APIKey != "" || !resp.AI.NoQuota || resp.AI.Reason == "" {
+		t.Fatalf("no quota: %+v %+v", resp, resp.AI)
+	}
+	k.err = errors.New("llm-management-api: HTTP 502: upstream")
+	code, resp := post(t, s, "Bearer "+token, Request{Email: "member@example.org", Event: "login", IDToken: idToken})
+	if code != 200 || resp.Action != "allow" || resp.Features == nil || resp.AI != nil {
+		t.Fatalf("failing key source: %d %+v %+v", code, resp, resp.AI)
+	}
+	assertNoSecretsLogged(t, logs)
+}
+
+// An admin is asked only for the key at login: allowed whatever happens, never looked up, the key when there is one.
+func TestAdminLoginGetsTheKeyOnly(t *testing.T) {
+	s, src, rp, _ := setup()
+	k, logs := withKeys(s)
+	_, resp := post(t, s, "Bearer "+token, Request{Email: "admin@example.org", Admin: true, Event: "login", IDToken: idToken})
+	if resp.Action != "allow" || resp.Features != nil || resp.AI == nil || resp.AI.APIKey != "sk-app-admin" {
+		t.Fatalf("%+v %+v", resp, resp.AI)
+	}
+	k.err = errors.New("down")
+	if code, resp := post(t, s, "Bearer "+token, Request{Email: "admin@example.org", Admin: true, Event: "login", IDToken: idToken}); code != 200 || resp.Action != "allow" || resp.AI != nil {
+		t.Fatalf("failing key source: %d %+v", code, resp)
+	}
+	if src.reads != 0 || rp.calls != 0 {
+		t.Fatalf("an admin was looked up: %d %d", src.reads, rp.calls)
+	}
+	assertNoSecretsLogged(t, logs)
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pfisterer/overleaf-sync/internal/access"
+	"github.com/pfisterer/overleaf-sync/internal/llmkey"
 	"github.com/pfisterer/overleaf-sync/internal/osmgt"
 	"github.com/pfisterer/overleaf-sync/internal/roleprovider"
 	"go.uber.org/zap"
@@ -21,7 +22,7 @@ import (
 // Path is where Overleaf posts.
 const Path = "/v1/access"
 
-// Request is what Overleaf posts.
+// Request is what Overleaf posts. IDToken is the person's Keycloak ID token, only at a login (event "login"), handed on to llm-management-api for their LLM key; it is never logged.
 type Request struct {
 	Email   string `json:"email"`
 	Sub     string `json:"sub"`
@@ -29,6 +30,7 @@ type Request struct {
 	NewUser bool   `json:"new_user"`
 	Admin   bool   `json:"admin"`
 	Event   string `json:"event"`
+	IDToken string `json:"id_token,omitempty"`
 }
 
 // Text is a text in German and English.
@@ -58,10 +60,18 @@ func FeaturesOf(l access.Level) *Features {
 	return &Features{CompileTimeout: l.CompileSeconds, AIEnabled: l.AI, StorageQuotaMB: l.StorageMB}
 }
 
-// Response is the answer: allow with the person's settings, or deny with a message and a link.
+// AI is the person's LLM key an allow at login carries, or why there is none: NoQuota when llm-management-api said definitely no key (no LLM tokens), with its reason. Overleaf keeps the key for the person's sessions and never writes it to its database. Missing in the answer: no key now (not at a login, or llm-management-api could not be asked), Overleaf keeps what it has.
+type AI struct {
+	APIKey  string `json:"apiKey,omitempty"`
+	NoQuota bool   `json:"noQuota,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// Response is the answer: allow with the person's settings (and at login their LLM key), or deny with a message and a link.
 type Response struct {
 	Action   string    `json:"action"`
 	Features *Features `json:"features,omitempty"`
+	AI       *AI       `json:"ai,omitempty"`
 	Message  *Text     `json:"message,omitempty"`
 	Link     *Link     `json:"link,omitempty"`
 }
@@ -183,7 +193,9 @@ type Server struct {
 	Token     string
 	Decider   *Decider
 	PortalURL string
-	Log       *zap.SugaredLogger
+	// Keys fetches a person's LLM key at login (with their ID token); nil = no keys in the answers.
+	Keys llmkey.Source
+	Log  *zap.SugaredLogger
 	// MaxBody bounds the request body.
 	MaxBody int64
 }
@@ -226,8 +238,8 @@ func (s *Server) access(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
 	if req.Admin {
-		// Overleaf does not ask for admins; should it, they keep access and their settings
-		writeJSON(w, http.StatusOK, Response{Action: "allow"})
+		// Overleaf asks for an admin only at login and only for their LLM key: they keep access and their settings, whatever this service could find out
+		writeJSON(w, http.StatusOK, Response{Action: "allow", AI: s.aiKey(r.Context(), req)})
 		return
 	}
 	if req.Email == "" {
@@ -251,5 +263,23 @@ func (s *Server) access(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Log.Debugw("access hook: allow", "user", req.UserID, "event", req.Event, "compile_seconds", lvl.CompileSeconds, "ai", lvl.AI, "storage_mb", lvl.StorageMB)
-	writeJSON(w, http.StatusOK, Response{Action: "allow", Features: FeaturesOf(lvl)})
+	writeJSON(w, http.StatusOK, Response{Action: "allow", Features: FeaturesOf(lvl), AI: s.aiKey(r.Context(), req)})
+}
+
+// aiKey is the person's LLM key for an allow: only at a login with an ID token (a recheck carries none and Overleaf keeps the key it has). When llm-management-api fails, nil: the person is still let in, just without a key now. Neither the key nor the token is logged.
+func (s *Server) aiKey(ctx context.Context, req Request) *AI {
+	if s.Keys == nil || req.Event != "login" || req.IDToken == "" || req.Email == "" {
+		return nil
+	}
+	res, err := s.Keys.UserKey(ctx, req.Email, req.Sub, req.IDToken)
+	if err != nil {
+		s.Log.Warnw("access hook: no LLM key for the login", "user", req.UserID, "admin", req.Admin, "error", err)
+		return nil
+	}
+	if res.Key == "" {
+		s.Log.Debugw("access hook: no LLM key (definite)", "user", req.UserID, "reason", res.Reason)
+		return &AI{NoQuota: true, Reason: res.Reason}
+	}
+	s.Log.Debugw("access hook: LLM key handed on", "user", req.UserID)
+	return &AI{APIKey: res.Key}
 }

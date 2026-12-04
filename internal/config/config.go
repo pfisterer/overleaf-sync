@@ -39,6 +39,10 @@ type Config struct {
 	HookAccessStaleMax   time.Duration
 	// PortalURL is where a deny sends the person (PORTAL_URL, default https://self-service.dhbw.cloud).
 	PortalURL string
+	// LLMUserKeyURL and LLMAppToken fetch a person's LLM key at login for the allow (LLM_USER_KEY_URL, llm-management-api's POST /v1/apps/overleaf/user-key; LLM_APP_TOKEN, Overleaf's app token there), handing on the ID token Overleaf got at the login; both or neither, without them the answers carry no key. LLMUserKeyTimeout bounds that call (LLM_USER_KEY_TIMEOUT, default 5s; Overleaf's ACCESS_HOOK_TIMEOUT_MS must leave room for it).
+	LLMUserKeyURL     string
+	LLMAppToken       string
+	LLMUserKeyTimeout time.Duration
 
 	// The cleanup of inactive projects and accounts, after each full run; off without NOTIFY_URL.
 	// NotifyURL and NotifyToken reach the notification service (NOTIFY_URL, its base URL; NOTIFY_TOKEN, this service's sender token there).
@@ -82,6 +86,8 @@ func Load() (Config, error) {
 		HookAddr:          envconf.String("HOOK_ADDR", ":8080"),
 		HookToken:         envconf.String("HOOK_TOKEN", ""),
 		PortalURL:         envconf.String("PORTAL_URL", "https://self-service.dhbw.cloud"),
+		LLMUserKeyURL:     envconf.String("LLM_USER_KEY_URL", ""),
+		LLMAppToken:       envconf.String("LLM_APP_TOKEN", ""),
 
 		NotifyURL:                  envconf.String("NOTIFY_URL", ""),
 		NotifyToken:                envconf.String("NOTIFY_TOKEN", ""),
@@ -108,6 +114,9 @@ func Load() (Config, error) {
 		return c, err
 	}
 	if c.HookAccessStaleMax, err = duration("HOOK_ACCESS_STALE_MAX", 15*time.Minute); err != nil {
+		return c, err
+	}
+	if c.LLMUserKeyTimeout, err = duration("LLM_USER_KEY_TIMEOUT", 5*time.Second); err != nil {
 		return c, err
 	}
 	if c.CleanupInactiveAfter, err = duration("CLEANUP_INACTIVE_AFTER", 90*24*time.Hour); err != nil {
@@ -153,6 +162,15 @@ func (c Config) validate() error {
 	if c.HookToken != "" && len(c.HookToken) < 16 {
 		errs = append(errs, errors.New("HOOK_TOKEN must be at least 16 characters"))
 	}
+	if (c.LLMUserKeyURL == "") != (c.LLMAppToken == "") {
+		errs = append(errs, errors.New("LLM_USER_KEY_URL and LLM_APP_TOKEN go together"))
+	}
+	if c.LLMAppToken != "" && len(c.LLMAppToken) < 32 {
+		errs = append(errs, errors.New("LLM_APP_TOKEN must be at least 32 characters"))
+	}
+	if c.LLMUserKeyURL != "" && c.LLMUserKeyTimeout <= 0 {
+		errs = append(errs, errors.New("LLM_USER_KEY_TIMEOUT must be above 0"))
+	}
 	if c.CleanupEnabled() {
 		if !c.CleanupDryRun && (c.NotifyToken == "" || len(c.CleanupAPIToken) < 32) {
 			errs = append(errs, errors.New("the cleanup without CLEANUP_DRY_RUN needs NOTIFY_TOKEN and CLEANUP_API_TOKEN (at least 32 characters)"))
@@ -175,6 +193,7 @@ func (c Config) LogFields() []any {
 		"role_provider_url", c.RoleProviderURL, "role_provider_token", redact.Secret(c.RoleProviderToken),
 		"interval", c.Interval.String(), "http_timeout", c.HTTPTimeout.String(),
 		"hook_addr", c.HookAddr, "hook_token", redact.Secret(c.HookToken), "hook_access_max_age", c.HookAccessMaxAge.String(), "portal_url", c.PortalURL,
+		"llm_user_key_url", c.LLMUserKeyURL, "llm_app_token", redact.Secret(c.LLMAppToken), "llm_user_key_timeout", c.LLMUserKeyTimeout.String(),
 		"cleanup", c.CleanupEnabled(), "cleanup_dry_run", c.CleanupDryRun, "notify_url", c.NotifyURL, "notify_token", redact.Secret(c.NotifyToken),
 		"overleaf_url", c.OverleafURL, "cleanup_api_token", redact.Secret(c.CleanupAPIToken), "overleaf_public_url", c.OverleafPublicURL,
 		"cleanup_inactive_after", c.CleanupInactiveAfter.String(), "cleanup_delete_after", c.CleanupDeleteAfter.String(),

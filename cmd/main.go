@@ -1,4 +1,4 @@
-// Command overleaf-sync connects an Overleaf instance to what the cloud self-service portal grants in LaTeX: os-mgt-api answers per person (root admins, and whoever an auto-approve budget grants LaTeX at once), with the compile time, AI assistant and storage of their most generous budget. Overleaf asks its access hook (HOOK_TOKEN) at login and while a person is active; the answer carries the person's settings, which Overleaf writes to the account itself. A full run over the accounts at start and every SYNC_INTERVAL reads and counts; after it, the cleanup (package accounts, with NOTIFY_URL) warns about projects nobody touched for three months, soft-deletes them three months after a warning the notification service took, and deletes accounts without access and without projects, through Overleaf's own deletion (the fork's cleanup API); CLEANUP_DRY_RUN (default on) only counts.
+// Command overleaf-sync connects an Overleaf instance to what the cloud self-service portal grants in LaTeX: os-mgt-api answers per person (root admins, and whoever an auto-approve budget grants LaTeX at once), with the compile time, AI assistant and storage of their most generous budget. Overleaf asks its access hook (HOOK_TOKEN) at login and while a person is active; the answer carries the person's settings, which Overleaf writes to the account itself, and at login, with LLM_USER_KEY_URL, the person's LLM key from llm-management-api against the ID token of that login. A full run over the accounts at start and every SYNC_INTERVAL reads and counts; after it, the cleanup (package accounts, with NOTIFY_URL) warns about projects nobody touched for three months, soft-deletes them three months after a warning the notification service took, and deletes accounts without access and without projects, through Overleaf's own deletion (the fork's cleanup API); CLEANUP_DRY_RUN (default on) only counts.
 package main
 
 import (
@@ -16,6 +16,7 @@ import (
 	"github.com/pfisterer/overleaf-sync/internal/accounts"
 	"github.com/pfisterer/overleaf-sync/internal/config"
 	"github.com/pfisterer/overleaf-sync/internal/hook"
+	"github.com/pfisterer/overleaf-sync/internal/llmkey"
 	"github.com/pfisterer/overleaf-sync/internal/notify"
 	"github.com/pfisterer/overleaf-sync/internal/osmgt"
 	"github.com/pfisterer/overleaf-sync/internal/overleaf"
@@ -83,6 +84,12 @@ func main() {
 			Decider:   &hook.Decider{Source: source, Roles: roles, MaxAge: cfg.HookAccessMaxAge, MinRefresh: cfg.HookAccessMinRefresh, StaleMax: cfg.HookAccessStaleMax},
 			PortalURL: cfg.PortalURL,
 			Log:       log,
+		}
+		if cfg.LLMUserKeyURL != "" {
+			// A person's LLM key with the allow at login, against the ID token of the login
+			h.Keys = llmkey.NewHTTP(cfg.LLMUserKeyURL, cfg.LLMAppToken, cfg.LLMUserKeyTimeout)
+		} else {
+			log.Warn("LLM_USER_KEY_URL not set: the access hook hands on no LLM keys")
 		}
 		mux.Handle("/", h.Handler())
 	} else {
