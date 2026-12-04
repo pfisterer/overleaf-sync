@@ -1,4 +1,4 @@
-// Command overleaf-sync connects an Overleaf instance to what the cloud self-service portal grants in LaTeX: os-mgt-api answers per person (root admins, and whoever an auto-approve budget grants LaTeX at once), with the compile time, AI assistant and storage of their most generous budget. Overleaf asks its access hook (HOOK_TOKEN) at login and while a person is active; the answer carries the person's settings, which Overleaf writes to the account itself. A full run over the accounts at start and every SYNC_INTERVAL only reads and counts; further jobs over the accounts (such as a cleanup of long inactive ones) belong there as further runs (package accounts).
+// Command overleaf-sync connects an Overleaf instance to what the cloud self-service portal grants in LaTeX: os-mgt-api answers per person (root admins, and whoever an auto-approve budget grants LaTeX at once), with the compile time, AI assistant and storage of their most generous budget. Overleaf asks its access hook (HOOK_TOKEN) at login and while a person is active; the answer carries the person's settings, which Overleaf writes to the account itself. A full run over the accounts at start and every SYNC_INTERVAL reads and counts; after it, the cleanup (package accounts, with NOTIFY_URL) warns about projects nobody touched for three months, soft-deletes them three months after a warning the notification service took, and deletes accounts without access and without projects, through Overleaf's own deletion (the fork's cleanup API); CLEANUP_DRY_RUN (default on) only counts.
 package main
 
 import (
@@ -16,6 +16,7 @@ import (
 	"github.com/pfisterer/overleaf-sync/internal/accounts"
 	"github.com/pfisterer/overleaf-sync/internal/config"
 	"github.com/pfisterer/overleaf-sync/internal/hook"
+	"github.com/pfisterer/overleaf-sync/internal/notify"
 	"github.com/pfisterer/overleaf-sync/internal/osmgt"
 	"github.com/pfisterer/overleaf-sync/internal/overleaf"
 	"github.com/pfisterer/overleaf-sync/internal/roleprovider"
@@ -54,7 +55,23 @@ func main() {
 		log.Fatalw("role provider", "error", err)
 	}
 	roles := &roleprovider.Cached{Next: rp, TTL: time.Minute}
-	runner := &accounts.Runner{Store: &overleaf.Mongo{DB: mc.Database(cfg.MongoDB)}, Access: source, Roles: roles, Log: log}
+	store := &overleaf.Mongo{DB: mc.Database(cfg.MongoDB)}
+	runner := &accounts.Runner{Store: store, Access: source, Roles: roles, Log: log}
+	var cleanup *accounts.Cleanup
+	if cfg.CleanupEnabled() {
+		cleanup = &accounts.Cleanup{
+			Runner: runner, Projects: store,
+			Overleaf: overleaf.NewAPI(cfg.OverleafURL, cfg.CleanupAPIToken, 2*time.Minute),
+			Notify:   notify.New(cfg.NotifyURL, cfg.NotifyToken, cfg.HTTPTimeout),
+			Policy: accounts.CleanupPolicy{
+				DryRun: cfg.CleanupDryRun, InactiveAfter: cfg.CleanupInactiveAfter, DeleteAfter: cfg.CleanupDeleteAfter,
+				MaxWarnings: cfg.CleanupMaxWarnings, MaxProjectDeletions: cfg.CleanupMaxProjectDeletions, MaxAccountDeletions: cfg.CleanupMaxAccountDeletions,
+				ProjectURL: cfg.OverleafPublicURL + "/project", Expire: cfg.CleanupExpire,
+			},
+		}
+	} else {
+		log.Warn("NOTIFY_URL not set: no cleanup of inactive projects and accounts")
+	}
 
 	if cfg.HookToken != "" {
 		h := &hook.Server{
@@ -75,6 +92,15 @@ func main() {
 			return nil
 		}
 		log.Infow("full run", fields...)
+		if cleanup != nil {
+			cst, err := cleanup.Run(ctx)
+			cfields := append([]any{"dry_run", cfg.CleanupDryRun}, cst.Fields()...)
+			if err != nil {
+				log.Warnw("cleanup stopped, next try at the next interval", append(cfields, "error", err)...)
+				return nil
+			}
+			log.Infow("cleanup", cfields...)
+		}
 		return nil
 	}, loop.Options{Name: "full-run", Log: log})
 	log.Info("overleaf-sync stopped")

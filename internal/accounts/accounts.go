@@ -1,4 +1,4 @@
-// Package accounts runs the jobs over all accounts of the Overleaf instance. Since 0.4.0 it only reads: a full run at start and every interval counts the accounts and asks os-mgt-api for each person, so the log shows how many have access; nothing is written. Per-person settings (compile time, AI assistant, storage) reach Overleaf with the access hook's answer (package hook), and who may log in is the hook's decision. Further jobs over the accounts, such as the cleanup of long inactive ones (a reminder after 12 months, then deletion), belong here as further runs over Store.
+// Package accounts runs the jobs over all accounts and projects of the Overleaf instance: a full run at start and every interval counts the accounts and asks os-mgt-api for each person, so the log shows how many have access; after it the cleanup (cleanup.go) warns about inactive projects, deletes them after a second period and deletes accounts without access and projects. Per-person settings (compile time, AI assistant, storage) reach Overleaf with the access hook's answer (package hook), and who may log in is the hook's decision.
 package accounts
 
 import (

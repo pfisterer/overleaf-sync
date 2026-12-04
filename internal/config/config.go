@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -37,7 +39,30 @@ type Config struct {
 	HookAccessStaleMax   time.Duration
 	// PortalURL is where a deny sends the person (PORTAL_URL, default https://self-service.dhbw.cloud).
 	PortalURL string
+
+	// The cleanup of inactive projects and accounts, after each full run; off without NOTIFY_URL.
+	// NotifyURL and NotifyToken reach the notification service (NOTIFY_URL, its base URL; NOTIFY_TOKEN, this service's sender token there).
+	NotifyURL   string
+	NotifyToken string
+	// OverleafURL is Overleaf on the Docker network (OVERLEAF_URL, default http://sharelatex) with the fork's cleanup API and its token (CLEANUP_API_TOKEN); OverleafPublicURL is where people open a project (OVERLEAF_PUBLIC_URL, default https://sharelatex.services.dhbw.cloud).
+	OverleafURL       string
+	CleanupAPIToken   string
+	OverleafPublicURL string
+	// CleanupDryRun only counts (CLEANUP_DRY_RUN, default true; only "false" or another false value of strconv.ParseBool switches it off).
+	CleanupDryRun bool
+	// CleanupInactiveAfter is the time without activity before the warning, CleanupDeleteAfter the time after it before the deletion (CLEANUP_INACTIVE_AFTER, CLEANUP_DELETE_AFTER: a Go duration or a number of days such as 90d; default 90d each).
+	CleanupInactiveAfter time.Duration
+	CleanupDeleteAfter   time.Duration
+	// Caps per pass (CLEANUP_MAX_WARNINGS 100, CLEANUP_MAX_PROJECT_DELETIONS 20, CLEANUP_MAX_ACCOUNT_DELETIONS 20).
+	CleanupMaxWarnings         int
+	CleanupMaxProjectDeletions int
+	CleanupMaxAccountDeletions int
+	// CleanupExpire lets Overleaf expire deleted projects and accounts after their restore time (CLEANUP_EXPIRE, default true; the time is Overleaf's OVERLEAF_PROJECT_HARD_DELETION_DELAY and OVERLEAF_USER_HARD_DELETION_DELAY).
+	CleanupExpire bool
 }
+
+// CleanupEnabled says whether the cleanup runs at all.
+func (c Config) CleanupEnabled() bool { return c.NotifyURL != "" }
 
 // Load reads the configuration and checks it.
 func Load() (Config, error) {
@@ -57,6 +82,17 @@ func Load() (Config, error) {
 		HookAddr:          envconf.String("HOOK_ADDR", ":8080"),
 		HookToken:         envconf.String("HOOK_TOKEN", ""),
 		PortalURL:         envconf.String("PORTAL_URL", "https://self-service.dhbw.cloud"),
+
+		NotifyURL:                  envconf.String("NOTIFY_URL", ""),
+		NotifyToken:                envconf.String("NOTIFY_TOKEN", ""),
+		OverleafURL:                envconf.String("OVERLEAF_URL", "http://sharelatex"),
+		CleanupAPIToken:            envconf.String("CLEANUP_API_TOKEN", ""),
+		OverleafPublicURL:          envconf.String("OVERLEAF_PUBLIC_URL", "https://sharelatex.services.dhbw.cloud"),
+		CleanupDryRun:              envconf.Bool("CLEANUP_DRY_RUN", true),
+		CleanupMaxWarnings:         envconf.Int("CLEANUP_MAX_WARNINGS", 100),
+		CleanupMaxProjectDeletions: envconf.Int("CLEANUP_MAX_PROJECT_DELETIONS", 20),
+		CleanupMaxAccountDeletions: envconf.Int("CLEANUP_MAX_ACCOUNT_DELETIONS", 20),
+		CleanupExpire:              envconf.Bool("CLEANUP_EXPIRE", true),
 	}
 	var err error
 	if c.Interval, err = duration("SYNC_INTERVAL", 15*time.Minute); err != nil {
@@ -74,6 +110,12 @@ func Load() (Config, error) {
 	if c.HookAccessStaleMax, err = duration("HOOK_ACCESS_STALE_MAX", 15*time.Minute); err != nil {
 		return c, err
 	}
+	if c.CleanupInactiveAfter, err = duration("CLEANUP_INACTIVE_AFTER", 90*24*time.Hour); err != nil {
+		return c, err
+	}
+	if c.CleanupDeleteAfter, err = duration("CLEANUP_DELETE_AFTER", 90*24*time.Hour); err != nil {
+		return c, err
+	}
 	return c, c.validate()
 }
 
@@ -81,6 +123,14 @@ func duration(key string, def time.Duration) (time.Duration, error) {
 	v := envconf.String(key, "")
 	if v == "" {
 		return def, nil
+	}
+	// Days as well, since Go durations stop at hours: 90d.
+	if days, ok := strings.CutSuffix(v, "d"); ok {
+		n, err := strconv.Atoi(days)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("%s: %q is not a number of days", key, v)
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
 	}
 	d, err := time.ParseDuration(v)
 	if err != nil {
@@ -103,6 +153,17 @@ func (c Config) validate() error {
 	if c.HookToken != "" && len(c.HookToken) < 16 {
 		errs = append(errs, errors.New("HOOK_TOKEN must be at least 16 characters"))
 	}
+	if c.CleanupEnabled() {
+		if !c.CleanupDryRun && (c.NotifyToken == "" || len(c.CleanupAPIToken) < 32) {
+			errs = append(errs, errors.New("the cleanup without CLEANUP_DRY_RUN needs NOTIFY_TOKEN and CLEANUP_API_TOKEN (at least 32 characters)"))
+		}
+		if c.CleanupInactiveAfter < time.Minute || c.CleanupDeleteAfter < time.Minute {
+			errs = append(errs, errors.New("CLEANUP_INACTIVE_AFTER and CLEANUP_DELETE_AFTER must be at least 1m"))
+		}
+		if c.CleanupMaxWarnings < 0 || c.CleanupMaxProjectDeletions < 0 || c.CleanupMaxAccountDeletions < 0 {
+			errs = append(errs, errors.New("CLEANUP_MAX_* must not be negative"))
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -114,5 +175,9 @@ func (c Config) LogFields() []any {
 		"role_provider_url", c.RoleProviderURL, "role_provider_token", redact.Secret(c.RoleProviderToken),
 		"interval", c.Interval.String(), "http_timeout", c.HTTPTimeout.String(),
 		"hook_addr", c.HookAddr, "hook_token", redact.Secret(c.HookToken), "hook_access_max_age", c.HookAccessMaxAge.String(), "portal_url", c.PortalURL,
+		"cleanup", c.CleanupEnabled(), "cleanup_dry_run", c.CleanupDryRun, "notify_url", c.NotifyURL, "notify_token", redact.Secret(c.NotifyToken),
+		"overleaf_url", c.OverleafURL, "cleanup_api_token", redact.Secret(c.CleanupAPIToken), "overleaf_public_url", c.OverleafPublicURL,
+		"cleanup_inactive_after", c.CleanupInactiveAfter.String(), "cleanup_delete_after", c.CleanupDeleteAfter.String(),
+		"cleanup_max_warnings", c.CleanupMaxWarnings, "cleanup_max_project_deletions", c.CleanupMaxProjectDeletions, "cleanup_max_account_deletions", c.CleanupMaxAccountDeletions, "cleanup_expire", c.CleanupExpire,
 	}
 }

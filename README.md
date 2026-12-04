@@ -2,7 +2,7 @@
 
 Connects an Overleaf instance (the [Ayakaleaf fork](https://github.com/pfisterer/ayakaleaf-pro) with its module `access-hook`) to what the cloud self-service platform grants in LaTeX: openstack-management-api answers per person whether they may use Overleaf and with which compile time, AI assistant and storage. Root admins always may; anybody else when a budget with automatic approval that they may request from grants LaTeX at once. No LaTeX project is needed.
 
-Since 0.4.0 the service writes nothing to Overleaf: Overleaf asks its **access hook** (`ACCESS_HOOK_URL`) at login and again while a person is active, this service answers, and the answer carries the person's settings, which Overleaf writes to the account itself (only when they differ). The old suspension mode (`SUSPEND`), the change stream, the sessions in Redis and the writes of compile time and AI flag by the full run are gone; no account was suspended by the service any more, so lifting its own old suspensions is gone as well.
+Since 0.4.0 the service writes no settings to Overleaf: Overleaf asks its **access hook** (`ACCESS_HOOK_URL`) at login and again while a person is active, this service answers, and the answer carries the person's settings, which Overleaf writes to the account itself (only when they differ). The old suspension mode (`SUSPEND`), the change stream, the sessions in Redis and the writes of compile time and AI flag by the full run are gone; no account was suspended by the service any more, so lifting its own old suspensions is gone as well.
 
 ## Access hook
 
@@ -23,7 +23,20 @@ The answer is kept per person: an allow `HOOK_ACCESS_MAX_AGE` (3 minutes), a den
 
 ## Full run
 
-At start and every `SYNC_INTERVAL` (15 minutes) a full run reads all accounts (collection `users`, only `email` and `isAdmin`) and asks for every non-admin person whether they have access; it writes nothing and logs only counts (`users`, `admins`, `access`, `no_access`, `unresolved`). It stops after three failures of os-mgt-api in a row. Further jobs over the accounts, such as the cleanup of long inactive ones (a reminder after 12 months, then deletion), belong in package `accounts` as further runs.
+At start and every `SYNC_INTERVAL` (15 minutes) a full run reads all accounts (collection `users`, only `email` and `isAdmin`) and asks for every non-admin person whether they have access; it writes nothing and logs only counts (`users`, `admins`, `access`, `no_access`, `unresolved`). It stops after three failures of os-mgt-api in a row; then the cleanup waits for the next interval too.
+
+## Cleanup of inactive projects and accounts (since 0.5.0)
+
+After each successful full run, with `NOTIFY_URL` set (rules decided 04.12.2026):
+
+- **Inactive** is a project nobody touched for `CLEANUP_INACTIVE_AFTER` (3 months): its last activity is the latest of `lastUpdated` (Overleaf sets it on every change of a doc or file, Git pushes included) and `lastOpened` (set whenever anybody opens the editor), its creation (the ObjectId's time) when neither is set. Trashed and archived projects count like any other. Only reading a project by Git clone or pull is no activity.
+- **Warning:** exactly one event `overleaf.project.deletion_pending` (class `action`) to the notification service, to the owner and every collaborator with write access (invited, or by read-write link), with the project's name, the deletion date (`due`, `data.delete_at`) and the link `OVERLEAF_PUBLIC_URL/project/<id>`. The service treats the type as mandatory (no unsubscribe, always at once, no reminders) and writes the text in German and English, recommending Git on gitlab.dhbw.cloud or a download. The key is `overleaf-deletion:<project>:<last activity in ms>`, so a repeat after a crash is a duplicate and a new inactive period a new warning. Only once the service answered 202 `accepted` or `duplicate` is the warning recorded on the project: `overleafSync.deletionWarnedAt`, `deletionDueAt` (warning + `CLEANUP_DELETE_AFTER`), `deletionActivity`, `deletionKey`, `deletionNotify`.
+- **Deletion:** a project still untouched at `deletionDueAt`, whose warning the service took, is soft-deleted through Overleaf itself (`POST /internal/cleanup/projects/<id>/delete` of the fork's module `cleanup-api`, `ProjectDeleter.deleteProject` with reason `inactivity`): it moves to `deletedProjects`, an admin can restore it, and Overleaf removes it for good after `OVERLEAF_PROJECT_HARD_DELETION_DELAY` (the cleanup asks Overleaf to expire, `CLEANUP_EXPIRE`). Overleaf refuses with 409 when somebody opened or edited it after the pass looked. Each deletion is recorded in the collection `overleafSyncDeletions` (kind, id, warning, outcome, time; no names or addresses).
+- **Reset:** any activity after the warning clears the mark and resolves the event at the service; a new warning follows after the next inactive period.
+- **Accounts:** an account is deleted (`POST /internal/cleanup/users/<id>/delete`, `UserDeleter.deleteUser` without mail) when the person has no access any more (os-mgt-api `GET /v1/areas/latex/access`, as for the hook) and owns no project, counting trashed ones and deleted ones not yet expired; never admins (Overleaf refuses them as well). The first person whose access cannot be read stops the account part of the pass.
+- **Safety:** `CLEANUP_DRY_RUN` (default `true`) only counts and logs. Nothing happens in a pass unless Overleaf's database and the notification service (`GET /healthz`) both answered at its start; a failed warning stops the pass. At most `CLEANUP_MAX_WARNINGS` warnings, `CLEANUP_MAX_PROJECT_DELETIONS` project and `CLEANUP_MAX_ACCOUNT_DELETIONS` account deletions per pass; the rest waits. Every pass logs one line `cleanup` with counts only: `projects`, `inactive`, `warned`, `warn_skipped` (no recipient known), `due`, `deleted`, `kept` (warning not taken, or activity at the last moment), `reset`, `accounts_candidates`, `accounts_no_access`, `accounts_deleted`, `access_unknown`, `capped`, `dry_run` (in a dry run the counts say what would have happened).
+
+Needs the fork 6.3.4-dhbw.7 or later with `CLEANUP_API_TOKEN` (same value on both sides) and a sender token of the notification service (`NOTIFY_TOKEN`, sender name `overleaf-sync`).
 
 ## Configuration
 
@@ -39,6 +52,13 @@ At start and every `SYNC_INTERVAL` (15 minutes) a full run reads all accounts (c
 | `HOOK_ADDR` | `:8080` | Where the access hook listens |
 | `HOOK_ACCESS_MAX_AGE` / `HOOK_ACCESS_MIN_REFRESH` / `HOOK_ACCESS_STALE_MAX` | `3m` / `15s` / `15m` | See "Access hook" |
 | `PORTAL_URL` | `https://self-service.dhbw.cloud` | Where a deny links to |
+| `NOTIFY_URL` / `NOTIFY_TOKEN` | — | Notification service (base URL) and this service's sender token; without `NOTIFY_URL` no cleanup |
+| `OVERLEAF_URL` / `CLEANUP_API_TOKEN` | `http://sharelatex` / — | Overleaf on the Docker network and the token of the fork's cleanup API (at least 32 characters) |
+| `OVERLEAF_PUBLIC_URL` | `https://sharelatex.services.dhbw.cloud` | Where the warning links a project (`/project/<id>`) |
+| `CLEANUP_DRY_RUN` | `true` | Only count; `false` acts |
+| `CLEANUP_INACTIVE_AFTER` / `CLEANUP_DELETE_AFTER` | `90d` / `90d` | Time without activity before the warning, time after the warning before the deletion (Go duration or days, `90d`; shorter for tests, at least `1m`) |
+| `CLEANUP_MAX_WARNINGS` / `CLEANUP_MAX_PROJECT_DELETIONS` / `CLEANUP_MAX_ACCOUNT_DELETIONS` | `100` / `20` / `20` | Caps per pass |
+| `CLEANUP_EXPIRE` | `true` | Ask Overleaf to expire deleted projects and accounts after their restore time |
 | `API_MODE` | `production` | `development`: coloured debug log |
 
 `REDIS_*`, `PUBLISH_ON_INDIVIDUAL_CHANNELS`, `DRY_RUN`, `SUSPEND`, `WATCH` and `MASS_GUARD_*` of 0.3 are no longer read.
@@ -47,19 +67,19 @@ Example (Docker Compose, next to Overleaf's service `mongo`):
 
 ```yaml
   overleaf-sync:
-    image: ghcr.io/pfisterer/overleaf-sync:0.4.0
+    image: ghcr.io/pfisterer/overleaf-sync:0.5.0
     restart: always
     depends_on: [mongo]
     environment:
       OSMGT_URL: https://os-mgt-api.example.org
       ROLE_PROVIDER_URL: https://role-provider.example.org
-    env_file: [overleaf-sync.env]   # OSMGT_TOKEN, ROLE_PROVIDER_TOKEN, HOOK_TOKEN
+    env_file: [overleaf-sync.env]   # OSMGT_TOKEN, ROLE_PROVIDER_TOKEN, HOOK_TOKEN, NOTIFY_URL, NOTIFY_TOKEN, CLEANUP_API_TOKEN
 ```
 
 ## Development
 
 ```
-make test     # unit tests (os-mgt-api client, access hook with its cache and features, full run)
+make test     # unit tests (os-mgt-api client, access hook with its cache and features, full run, cleanup, cleanup API client)
 make build    # ./tmp/build/overleaf-sync
 make publish  # image for linux/amd64 to ghcr.io/pfisterer/overleaf-sync:<VERSION>
 ```
