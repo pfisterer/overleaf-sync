@@ -1,4 +1,4 @@
-// Command overleaf-sync keeps the accounts of an Overleaf instance in line with the LaTeX projects of the cloud self-service portal: who is a member of an active LaTeX project may use Overleaf, with the compile time and AI assistant of their projects. Overleaf asks its access hook (HOOK_TOKEN) at login and while a person is active; in the old mode (SUSPEND) everybody else (except Overleaf admins) is suspended instead. Further jobs over the accounts (such as a cleanup of long inactive ones) belong here as further loops next to the full run.
+// Command overleaf-sync keeps the accounts of an Overleaf instance in line with what the cloud self-service portal grants in LaTeX: os-mgt-api answers per person (root admins, and whoever an auto-approve budget grants LaTeX at once), with the compile time and AI assistant of their most generous budget. Overleaf asks its access hook (HOOK_TOKEN) at login and while a person is active; in the old mode (SUSPEND) everybody else (except Overleaf admins) is suspended instead. Further jobs over the accounts (such as a cleanup of long inactive ones) belong here as further loops next to the full run.
 package main
 
 import (
@@ -15,8 +15,8 @@ import (
 	"github.com/pfisterer/cloud-self-service-golib/retry"
 	"github.com/pfisterer/overleaf-sync/internal/config"
 	"github.com/pfisterer/overleaf-sync/internal/hook"
+	"github.com/pfisterer/overleaf-sync/internal/osmgt"
 	"github.com/pfisterer/overleaf-sync/internal/overleaf"
-	"github.com/pfisterer/overleaf-sync/internal/projects"
 	"github.com/pfisterer/overleaf-sync/internal/roleprovider"
 	"github.com/pfisterer/overleaf-sync/internal/syncer"
 	"github.com/redis/go-redis/v9"
@@ -54,10 +54,7 @@ func main() {
 		log.Fatalw("Redis unreachable", "error", err)
 	}
 
-	var source projects.Source = projects.NewHTTP(cfg.OsmgtURL, cfg.OsmgtToken, cfg.HTTPTimeout)
-	if cfg.ProjectsFile != "" {
-		source = projects.File{Path: cfg.ProjectsFile}
-	}
+	source := osmgt.NewHTTP(cfg.OsmgtURL, cfg.OsmgtToken, cfg.HTTPTimeout)
 	rp, err := roleprovider.NewHTTP(cfg.RoleProviderURL, cfg.RoleProviderToken, cfg.HTTPTimeout)
 	if err != nil {
 		log.Fatalw("role provider", "error", err)
@@ -65,15 +62,14 @@ func main() {
 	roles := &roleprovider.Cached{Next: rp, TTL: time.Minute}
 	store := &overleaf.Mongo{DB: mc.Database(cfg.MongoDB)}
 	s := &syncer.Syncer{
-		Store:          store,
-		Sessions:       &overleaf.Sessions{Client: rc, IndividualChannels: cfg.PublishOnIndividualChannels},
-		Projects:       source,
-		Roles:          roles,
-		Log:            log,
-		DryRun:         cfg.DryRun,
-		Suspend:        cfg.Suspend,
-		Guard:          syncer.Guard{Fraction: cfg.GuardFraction, Min: cfg.GuardMin},
-		ProjectsMaxAge: time.Minute,
+		Store:    store,
+		Sessions: &overleaf.Sessions{Client: rc, IndividualChannels: cfg.PublishOnIndividualChannels},
+		Access:   source,
+		Roles:    roles,
+		Log:      log,
+		DryRun:   cfg.DryRun,
+		Suspend:  cfg.Suspend,
+		Guard:    syncer.Guard{Fraction: cfg.GuardFraction, Min: cfg.GuardMin},
 	}
 
 	if cfg.Suspend && cfg.Watch {
@@ -82,7 +78,7 @@ func main() {
 	if cfg.HookToken != "" {
 		h := &hook.Server{
 			Token:     cfg.HookToken,
-			Decider:   &hook.Decider{Projects: &hook.Projects{Source: source, MaxAge: cfg.HookProjectsMaxAge, MinRefresh: cfg.HookProjectsMinRefresh, StaleMax: cfg.HookProjectsStaleMax}, Roles: roles},
+			Decider:   &hook.Decider{Source: source, Roles: roles, MaxAge: cfg.HookAccessMaxAge, MinRefresh: cfg.HookAccessMinRefresh, StaleMax: cfg.HookAccessStaleMax},
 			PortalURL: cfg.PortalURL,
 			Log:       log,
 			OnAllow:   func(id string) { s.Soon(ctx, id) },
@@ -93,7 +89,7 @@ func main() {
 	}
 	loop.Run(ctx, loop.Schedule{Interval: cfg.Interval}, func(ctx context.Context) error {
 		st, err := s.Full(ctx)
-		fields := []any{"dry_run", st.DryRun, "projects", st.Projects, "users", st.Users, "admins", st.Admins, "eligible", st.Eligible, "access", st.Access, "no_access", st.NoAccess, "unresolved", st.Unresolved, "unchanged", st.Unchanged, "set_compile_timeout", st.CompileTimeout, "set_ai", st.AI, "suspend", st.Suspend, "unsuspend", st.Unsuspend, "lifted", st.Lifted, "failed", st.Failed, "sessions_closed", st.SessionsClosed}
+		fields := []any{"dry_run", st.DryRun, "users", st.Users, "admins", st.Admins, "eligible", st.Eligible, "access", st.Access, "no_access", st.NoAccess, "unresolved", st.Unresolved, "unchanged", st.Unchanged, "set_compile_timeout", st.CompileTimeout, "set_ai", st.AI, "suspend", st.Suspend, "unsuspend", st.Unsuspend, "lifted", st.Lifted, "failed", st.Failed, "sessions_closed", st.SessionsClosed}
 		switch {
 		case errors.Is(err, syncer.ErrMassSuspension):
 			return nil // logged as an alarm by the run itself

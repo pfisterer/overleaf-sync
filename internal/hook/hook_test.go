@@ -12,28 +12,26 @@ import (
 	"time"
 
 	"github.com/pfisterer/overleaf-sync/internal/access"
+	"github.com/pfisterer/overleaf-sync/internal/osmgt"
 	"github.com/pfisterer/overleaf-sync/internal/roleprovider"
 	"go.uber.org/zap"
 )
 
 const token = "0123456789abcdef-test"
 
-// source is a project list that can change and fail, and counts its reads.
+// source is os-mgt-api's access answer: grants that can change and fail; it counts its reads.
 type source struct {
-	mu    sync.Mutex
-	list  []access.Project
-	err   error
-	reads int
+	mu     sync.Mutex
+	grants []osmgt.Grant
+	err    error
+	reads  int
 }
 
-func (s *source) ActiveLatexProjects(context.Context) ([]access.Project, error) {
+func (s *source) Access(ctx context.Context, tokens []string) (access.Level, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads++
-	if s.err != nil {
-		return nil, s.err
-	}
-	return s.list, nil
+	return osmgt.Static{Grants: s.grants, Err: s.err}.Access(ctx, tokens)
 }
 
 // roles is a role provider that can change and counts its calls.
@@ -59,16 +57,13 @@ type clock struct{ t time.Time }
 func (c *clock) now() time.Time { return c.t }
 
 func setup() (*Server, *source, *roles, *clock, *[]string) {
-	src := &source{list: []access.Project{{ID: "p", Members: []string{"group:kurs", "user:solo@example.org"}}}}
+	src := &source{grants: []osmgt.Grant{{Tokens: []string{"group:kurs", "user:solo@example.org"}, CompileSeconds: 180, AI: true}}}
 	rp := &roles{table: map[string][]string{"member@example.org": {"user:member@example.org", "group:kurs#member"}}}
 	c := &clock{t: time.Unix(1_000_000, 0)}
 	allowed := &[]string{}
 	s := &Server{
 		Token: token,
-		Decider: &Decider{
-			Projects: &Projects{Source: src, MaxAge: 3 * time.Minute, MinRefresh: 15 * time.Second, StaleMax: 15 * time.Minute, Now: c.now},
-			Roles:    &roleprovider.Cached{Next: rp, TTL: time.Minute, Now: c.now},
-		},
+		Decider: &Decider{Source: src, Roles: &roleprovider.Cached{Next: rp, TTL: time.Minute, Now: c.now}, MaxAge: 3 * time.Minute, MinRefresh: 15 * time.Second, StaleMax: 15 * time.Minute, Now: c.now},
 		PortalURL: "https://self-service.example",
 		Log:       zap.NewNop().Sugar(),
 		OnAllow:   func(id string) { *allowed = append(*allowed, id) },
@@ -90,7 +85,7 @@ func post(t *testing.T, s *Server, auth string, body any) (int, Response) {
 	return rec.Code, resp
 }
 
-func TestAllowForAMemberOfALatexProject(t *testing.T) {
+func TestAllowWhenTheBudgetsGrantLaTeX(t *testing.T) {
 	s, _, _, _, allowed := setup()
 	code, resp := post(t, s, "Bearer "+token, Request{Email: "Member@Example.org", UserID: "u1", Event: "login"})
 	if code != 200 || resp.Action != "allow" {
@@ -114,7 +109,7 @@ func TestDenyWithMessageAndLink(t *testing.T) {
 	if code != 200 || resp.Action != "deny" {
 		t.Fatalf("%d %+v", code, resp)
 	}
-	if resp.Message == nil || !strings.Contains(resp.Message.DE, "LaTeX-Projekt") || !strings.Contains(resp.Message.EN, "LaTeX project") {
+	if resp.Message == nil || !strings.Contains(resp.Message.DE, "Budget") || !strings.Contains(resp.Message.EN, "budget") {
 		t.Errorf("message %+v", resp.Message)
 	}
 	if resp.Link == nil || resp.Link.URL != "https://self-service.example" || resp.Link.Label.DE == "" || resp.Link.Label.EN == "" {
@@ -171,7 +166,7 @@ func TestBadRequests(t *testing.T) {
 	}
 }
 
-func TestUnknownProjectsAreAnErrorNeverADeny(t *testing.T) {
+func TestUnknownAccessIsAnErrorNeverADeny(t *testing.T) {
 	s, src, _, _, _ := setup()
 	src.err = errors.New("os-mgt-api down")
 	code, resp := post(t, s, "Bearer "+token, Request{Email: "member@example.org"})
@@ -188,7 +183,7 @@ func TestUnknownTokensAreAnErrorNeverADeny(t *testing.T) {
 	}
 }
 
-func TestAStaleListStillAnswersForAWhile(t *testing.T) {
+func TestAStaleAnswerStillHoldsForAWhile(t *testing.T) {
 	s, src, _, c, _ := setup()
 	if code, _ := post(t, s, "Bearer "+token, Request{Email: "member@example.org"}); code != 200 {
 		t.Fatal(code)
@@ -204,12 +199,17 @@ func TestAStaleListStillAnswersForAWhile(t *testing.T) {
 	}
 }
 
-func TestAPersonWithoutAccessMakesBothSourcesBeAskedAgain(t *testing.T) {
+func TestADenyIsAskedAgainSoonWithFreshTokens(t *testing.T) {
 	s, src, rp, c, _ := setup()
 	if _, resp := post(t, s, "Bearer "+token, Request{Email: "new@example.org"}); resp.Action != "deny" {
 		t.Fatalf("%+v", resp)
 	}
-	// the person joins the course group; the kept list and tokens are still young
+	// Within MinRefresh the deny holds, without asking.
+	reads := src.reads
+	if _, resp := post(t, s, "Bearer "+token, Request{Email: "new@example.org"}); resp.Action != "deny" || src.reads != reads {
+		t.Fatalf("%+v, reads %d -> %d", resp, reads, src.reads)
+	}
+	// The person joins the course group; the role provider's cache is still young, but a deny asks it afresh.
 	rp.mu.Lock()
 	rp.table["new@example.org"] = []string{"group:kurs"}
 	rp.mu.Unlock()
@@ -217,22 +217,46 @@ func TestAPersonWithoutAccessMakesBothSourcesBeAskedAgain(t *testing.T) {
 	if _, resp := post(t, s, "Bearer "+token, Request{Email: "new@example.org"}); resp.Action != "allow" {
 		t.Fatalf("after joining: %+v", resp)
 	}
-	// a new project for somebody else: read again on demand, but not more often than MinRefresh
-	readsBefore := src.reads
-	post(t, s, "Bearer "+token, Request{Email: "other@example.org"})
-	post(t, s, "Bearer "+token, Request{Email: "other@example.org"})
-	if src.reads-readsBefore > 1 {
-		t.Fatalf("project list read %d times within MinRefresh", src.reads-readsBefore)
-	}
 }
 
-func TestMembersAreAnsweredFromTheKeptList(t *testing.T) {
-	s, src, _, _, _ := setup()
+func TestAnAllowIsKeptMaxAgeThenAskedAgain(t *testing.T) {
+	s, src, _, c, _ := setup()
 	for range 5 {
 		post(t, s, "Bearer "+token, Request{Email: "member@example.org"})
 	}
 	if src.reads != 1 {
-		t.Fatalf("project list read %d times, want 1", src.reads)
+		t.Fatalf("asked %d times, want 1", src.reads)
+	}
+	// The budget no longer grants LaTeX: once MaxAge is over the person is denied.
+	src.mu.Lock()
+	src.grants = nil
+	src.mu.Unlock()
+	c.t = c.t.Add(4 * time.Minute)
+	if _, resp := post(t, s, "Bearer "+token, Request{Email: "member@example.org"}); resp.Action != "deny" {
+		t.Fatalf("after MaxAge: %+v", resp)
+	}
+}
+
+func TestAFailingSourceIsNotHammered(t *testing.T) {
+	s, src, _, _, _ := setup()
+	src.err = errors.New("os-mgt-api down")
+	for range 5 {
+		if code, _ := post(t, s, "Bearer "+token, Request{Email: "member@example.org"}); code != http.StatusServiceUnavailable {
+			t.Fatalf("%d, want 503", code)
+		}
+	}
+	if src.reads != 1 {
+		t.Fatalf("asked %d times within MinRefresh, want 1", src.reads)
+	}
+}
+
+func TestAnswersArePerPerson(t *testing.T) {
+	s, _, _, _, _ := setup()
+	if _, resp := post(t, s, "Bearer "+token, Request{Email: "member@example.org"}); resp.Action != "allow" {
+		t.Fatalf("%+v", resp)
+	}
+	if _, resp := post(t, s, "Bearer "+token, Request{Email: "test-no-access@example.org"}); resp.Action != "deny" {
+		t.Fatalf("%+v", resp)
 	}
 }
 

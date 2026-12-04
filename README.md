@@ -1,8 +1,8 @@
 # overleaf-sync
 
-Keeps the accounts of an Overleaf instance (Community Edition or a derivative such as Ayakaleaf) in line with the LaTeX projects of the cloud self-service platform: whoever is a member of an active LaTeX project may use Overleaf, with the compile time and the AI assistant their projects grant.
+Keeps the accounts of an Overleaf instance (Community Edition or a derivative such as Ayakaleaf) in line with what the cloud self-service platform grants in LaTeX: openstack-management-api answers per person whether they may use Overleaf and with which compile time and AI assistant. Root admins always may; anybody else when a budget with automatic approval that they may request from grants LaTeX at once. No LaTeX project is needed (since 0.3.0; before, access came from the members of LaTeX projects).
 
-Who may log in is decided by Overleaf's **access hook** (`ACCESS_HOOK_URL` of the [Ayakaleaf fork](https://github.com/pfisterer/ayakaleaf-pro), module `access-hook`), which this service answers: Overleaf asks at login and again while a person is active, and shows a person without a LaTeX project a hint with a link to the self-service. The older **suspension mode** (`SUSPEND=true`), for an Overleaf without that hook, suspends everybody else instead (Overleaf admins never).
+Who may log in is decided by Overleaf's **access hook** (`ACCESS_HOOK_URL` of the [Ayakaleaf fork](https://github.com/pfisterer/ayakaleaf-pro), module `access-hook`), which this service answers: Overleaf asks at login and again while a person is active, and shows a person without access a hint with a link to the self-service. The older **suspension mode** (`SUSPEND=true`), for an Overleaf without that hook, suspends everybody else instead (Overleaf admins never).
 
 It runs next to Overleaf (for example as one more service in its Docker Compose stack), with access to Overleaf's MongoDB and Redis, and needs no change to Overleaf itself: it writes exactly the fields Overleaf already evaluates.
 
@@ -10,22 +10,21 @@ It runs next to Overleaf (for example as one more service in its Docker Compose 
 
 `POST /v1/access` with `Authorization: Bearer <HOOK_TOKEN>` and `{"email", "sub", "user_id", "new_user", "admin", "event"}` answers:
 
-- `{"action": "allow"}` for a member of an active LaTeX project (the same rule as below) and for `admin: true`;
-- `{"action": "deny", "message": {"de", "en"}, "link": {"url": PORTAL_URL, "label": {"de", "en"}}}` for anybody else: no access to LaTeX yet, access comes with a LaTeX project in the self-service (course, supervision or budget), then log in again;
+- `{"action": "allow"}` for a person with access (the same rule as below) and for `admin: true`;
+- `{"action": "deny", "message": {"de", "en"}, "link": {"url": PORTAL_URL, "label": {"de", "en"}}}` for anybody else: no access to LaTeX yet, access comes from a budget in the self-service that grants LaTeX (course or site), no project needed, then log in again;
 - `401` for a wrong or missing token, `400` for a request without an email;
-- `503` when the project list or the person's tokens cannot be read: unknown is never "no", Overleaf then applies its own failure policy (the last decision holds).
+- `503` when os-mgt-api or the person's tokens cannot be read: unknown is never "no", Overleaf then applies its own failure policy (the last decision holds).
 
-The project list is kept `HOOK_PROJECTS_MAX_AGE` (3 minutes). For a person without access by the kept list and tokens, both are read again at once (the list at most every `HOOK_PROJECTS_MIN_REFRESH`, 15 s), so that someone who just got a project gets in. When os-mgt-api fails, a list younger than `HOOK_PROJECTS_STALE_MAX` (15 minutes) still answers. For every person let in with a `user_id`, their account is compared soon (at most every 10 minutes), so the compile time and AI assistant of a new account do not wait for the next full run. `GET /healthz` answers `ok`.
+The answer is kept per person: an allow `HOOK_ACCESS_MAX_AGE` (3 minutes), a deny only `HOOK_ACCESS_MIN_REFRESH` (15 s), after which it is asked again with fresh tokens, so that someone who just got LaTeX on a budget gets in. When os-mgt-api or the role provider fails, an answer younger than `HOOK_ACCESS_STALE_MAX` (15 minutes) still holds; a failing source is asked again for the same person at most every `HOOK_ACCESS_MIN_REFRESH`. For every person let in with a `user_id`, their account is compared soon (at most every 10 minutes), so the compile time and AI assistant of a new account do not wait for the next full run. `GET /healthz` answers `ok`.
 
-Without `SUSPEND` the service suspends nobody and follows no change stream; every full run (the first at start) lifts all suspensions it set itself (marked `overleafSync.suspendedAt`) and only those, even when the project list cannot be read. Further jobs over the accounts, such as a cleanup of long inactive ones, belong in this service as further loops next to the full run.
+Without `SUSPEND` the service suspends nobody and follows no change stream; every full run (the first at start) lifts all suspensions it set itself (marked `overleafSync.suspendedAt`) and only those, even when os-mgt-api cannot be reached. Further jobs over the accounts, such as a cleanup of long inactive ones, belong in this service as further loops next to the full run.
 
 ## How it decides
 
 For every account (collection `users` of Overleaf's database):
 
 1. The account's address goes to the role provider (`GET /v1/users/{email}/tokens`, with a resolve token), which answers with the person's tokens: `user:<email>`, `group:<id>` and `group:<id>#<relation>` for every group they are in.
-2. The active LaTeX projects come from openstack-management-api (`GET /v1/areas/latex/projects`, with a service token), each with its members (`authorized_users`, the same token spelling) and its resources: `compile_seconds` (time limit of one compile run, default 180) and `ai` (1 or 0, default 1).
-3. A person has access if any of their tokens is a member of any active LaTeX project, in any role. The level is the maximum over those projects: the longest compile time, and the AI assistant if any project allows it.
+2. These tokens, with the person's own `user:<email>`, go to openstack-management-api (`GET /v1/areas/latex/access?token=…&token=…`, with a service token), which answers `{"access", "compile_seconds", "ai"}`: root admins always (the catalogue's max, AI on); anybody else by the approved budgets with automatic approval that name one of their tokens as eligible requester, what those grant at once of `latex-compile-seconds` and `latex-ai` (the budget's effective limit, capped by the per-person limit of the approval). The longest compile time counts, and the AI assistant if any of them grants it. A budget where a request waits for a decision gives no access.
 
 What is written:
 
@@ -51,7 +50,7 @@ Notes on Overleaf's side, as found in its code:
 
 ## What it never does
 
-- **No change without knowledge.** If the project list cannot be read, a full run changes nothing at all; if a person's tokens cannot be read, that person is left as they are. Unlike other consumers of the role provider, a failed lookup does not fall back to the person's own user token, since that would read as "in no group".
+- **No change without knowledge.** If os-mgt-api fails for three accounts in a row, or for every account, a full run changes nothing at all (beyond lifting its own suspensions without `SUSPEND`); if a person's tokens or answer cannot be read, that person is left as they are. Unlike other consumers of the role provider, a failed lookup does not fall back to the person's own user token, since that would read as "in no group".
 - **No mass suspension.** A full run that would suspend more than `MASS_GUARD_FRACTION` (default 50 %) of the active non-admin accounts and more than `MASS_GUARD_MIN` (default 2) of them changes nothing and logs an `ALARM` at error level. Between two full runs, the change stream may suspend at most as many accounts as that guard allows, and none before the first full run passed it.
 - **Nothing in a dry run.** `DRY_RUN` is `true` unless set otherwise: the service only counts what it would change.
 
@@ -65,8 +64,7 @@ The log says per run only counts (`users`, `admins`, `access`, `no_access`, `unr
 | `MONGO_DB` | `sharelatex` | Overleaf's database |
 | `REDIS_ADDR` / `REDIS_PASSWORD` | `redis:6379` / empty | Overleaf's Redis (sessions, editor events) |
 | `PUBLISH_ON_INDIVIDUAL_CHANNELS` | `false` | Same as Overleaf's setting: editor events per project channel |
-| `OSMGT_URL` / `OSMGT_TOKEN` | — | openstack-management-api and its service token |
-| `PROJECTS_FILE` | empty | Read the projects from a file in the endpoint's format instead (for a dry run without os-mgt-api); wins when set |
+| `OSMGT_URL` / `OSMGT_TOKEN` | — | openstack-management-api (0.8.99 or later, `GET /v1/areas/latex/access`) and its service read token |
 | `ROLE_PROVIDER_URL` / `ROLE_PROVIDER_TOKEN` | — | Role provider and a resolve token |
 | `SYNC_INTERVAL` | `15m` | Time between full runs (Go duration, at least 1m) |
 | `HTTP_TIMEOUT` | `10s` | Time limit of every call of os-mgt-api and the role provider |
@@ -75,7 +73,7 @@ The log says per run only counts (`users`, `admins`, `access`, `no_access`, `unr
 | `WATCH` | `true` | Follow the change stream between full runs (only with `SUSPEND`) |
 | `HOOK_TOKEN` | empty | Bearer token of the access hook (at least 16 characters); empty: no hook |
 | `HOOK_ADDR` | `:8080` | Where the access hook listens |
-| `HOOK_PROJECTS_MAX_AGE` / `HOOK_PROJECTS_MIN_REFRESH` / `HOOK_PROJECTS_STALE_MAX` | `3m` / `15s` / `15m` | See "Access hook" |
+| `HOOK_ACCESS_MAX_AGE` / `HOOK_ACCESS_MIN_REFRESH` / `HOOK_ACCESS_STALE_MAX` | `3m` / `15s` / `15m` | See "Access hook" (replace `HOOK_PROJECTS_*` of 0.2) |
 | `PORTAL_URL` | `https://self-service.dhbw.cloud` | Where a deny links to |
 | `MASS_GUARD_FRACTION` / `MASS_GUARD_MIN` | `0.5` / `2` | See "What it never does" |
 | `API_MODE` | `production` | `development`: coloured debug log (shows every would-be change of a dry run) |
@@ -84,7 +82,7 @@ Example (Docker Compose, next to Overleaf's services `mongo` and `redis`):
 
 ```yaml
   overleaf-sync:
-    image: ghcr.io/pfisterer/overleaf-sync:0.2.0
+    image: ghcr.io/pfisterer/overleaf-sync:0.3.0
     restart: always
     depends_on: [mongo, redis]
     environment:
@@ -97,7 +95,7 @@ Example (Docker Compose, next to Overleaf's services `mongo` and `redis`):
 ## Development
 
 ```
-make test     # unit tests (decision, levels, fail-safe, guard, lifting, access hook, Mongo filters, Redis sessions)
+make test     # unit tests (decision, os-mgt-api client, fail-safe, guard, lifting, access hook and its cache, Mongo filters, Redis sessions)
 make build    # ./tmp/build/overleaf-sync
 make publish  # image for linux/amd64 to ghcr.io/pfisterer/overleaf-sync:<VERSION>
 ```

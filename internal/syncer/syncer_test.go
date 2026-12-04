@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/pfisterer/overleaf-sync/internal/access"
-	"github.com/pfisterer/overleaf-sync/internal/projects"
+	"github.com/pfisterer/overleaf-sync/internal/osmgt"
 	"github.com/pfisterer/overleaf-sync/internal/roleprovider"
 	"go.uber.org/zap"
 )
@@ -84,9 +84,9 @@ func (f *fakeSessions) Close(_ context.Context, id string, _ []string) (int, err
 	return 1, nil
 }
 
-func newSyncer(store *fakeStore, ps projects.Source, rp roleprovider.Resolver) (*Syncer, *fakeSessions) {
+func newSyncer(store *fakeStore, ps osmgt.Source, rp roleprovider.Resolver) (*Syncer, *fakeSessions) {
 	sess := &fakeSessions{}
-	return &Syncer{Store: store, Sessions: sess, Projects: ps, Roles: rp, Log: zap.NewNop().Sugar(), Suspend: true, Guard: Guard{Fraction: 0.5, Min: 2}, ProjectsMaxAge: time.Minute}, sess
+	return &Syncer{Store: store, Sessions: sess, Access: ps, Roles: rp, Log: zap.NewNop().Sugar(), Suspend: true, Guard: Guard{Fraction: 0.5, Min: 2}}, sess
 }
 
 func user(id string) User {
@@ -142,7 +142,7 @@ func TestFullAppliesLevelsAndSuspends(t *testing.T) {
 	admin := user("root")
 	admin.IsAdmin = true
 	store := newStore(user("a"), user("b"), user("c"), user("d"), user("e"), admin)
-	ps := projects.Static{Projects: []access.Project{{Members: []string{"group:kurs"}, CompileSeconds: 300, AI: false}, {Members: []string{"user:b@example.org", "user:c@example.org", "user:d@example.org"}, CompileSeconds: 120, AI: true}}}
+	ps := osmgt.Static{Grants: []osmgt.Grant{{Tokens: []string{"group:kurs"}, CompileSeconds: 300, AI: false}, {Tokens: []string{"user:b@example.org", "user:c@example.org", "user:d@example.org"}, CompileSeconds: 120, AI: true}}}
 	rp := roleprovider.Static{Table: map[string][]string{"a@example.org": {"user:a@example.org", "group:kurs"}}}
 	s, sess := newSyncer(store, ps, rp)
 	st, err := s.Full(ctx)
@@ -168,7 +168,7 @@ func TestFullAppliesLevelsAndSuspends(t *testing.T) {
 
 func TestFullDryRunChangesNothing(t *testing.T) {
 	store := newStore(user("a"), user("b"), user("c"), user("d"))
-	s, sess := newSyncer(store, projects.Static{Projects: []access.Project{{Members: []string{"user:a@example.org", "user:b@example.org", "user:c@example.org"}, CompileSeconds: 60}}}, roleprovider.Static{})
+	s, sess := newSyncer(store, osmgt.Static{Grants: []osmgt.Grant{{Tokens: []string{"user:a@example.org", "user:b@example.org", "user:c@example.org"}, CompileSeconds: 60}}}, roleprovider.Static{})
 	s.DryRun = true
 	st, err := s.Full(ctx)
 	if err != nil {
@@ -182,14 +182,18 @@ func TestFullDryRunChangesNothing(t *testing.T) {
 	}
 }
 
-func TestFullFailSafeWhenProjectsUnknown(t *testing.T) {
-	store := newStore(user("a"), user("b"))
-	s, _ := newSyncer(store, projects.Static{Err: errors.New("os-mgt-api down")}, roleprovider.Static{})
+func TestFullFailSafeWhenAccessUnknown(t *testing.T) {
+	store := newStore(user("a"), user("b"), user("c"), user("d"), user("e"))
+	src := &counting{next: osmgt.Static{Err: errors.New("os-mgt-api down")}}
+	s, _ := newSyncer(store, src, roleprovider.Static{})
 	if _, err := s.Full(ctx); err == nil {
 		t.Fatal("want an error")
 	}
 	if store.applied != 0 {
-		t.Fatalf("wrote %d accounts without knowing the projects", store.applied)
+		t.Fatalf("wrote %d accounts without knowing their access", store.applied)
+	}
+	if src.calls != maxSourceFailures {
+		t.Fatalf("asked os-mgt-api %d times, want to stop after %d failures in a row", src.calls, maxSourceFailures)
 	}
 }
 
@@ -200,7 +204,7 @@ func TestFullFailSafeWhenRoleProviderDown(t *testing.T) {
 		us = append(us, user(fmt.Sprint("u", i)))
 	}
 	store := newStore(us...)
-	s, sess := newSyncer(store, projects.Static{Projects: []access.Project{{Members: []string{"group:all"}, CompileSeconds: 300}}}, roleprovider.Static{Err: errors.New("connection refused")})
+	s, sess := newSyncer(store, osmgt.Static{Grants: []osmgt.Grant{{Tokens: []string{"group:all"}, CompileSeconds: 300}}}, roleprovider.Static{Err: errors.New("connection refused")})
 	st, err := s.Full(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -213,7 +217,7 @@ func TestFullFailSafeWhenRoleProviderDown(t *testing.T) {
 func TestFullFailSafePerAccount(t *testing.T) {
 	store := newStore(user("a"), user("b"))
 	rp := roleprovider.Static{Table: map[string][]string{"a@example.org": {"group:all"}}, Errors: map[string]error{"b@example.org": errors.New("timeout")}}
-	s, _ := newSyncer(store, projects.Static{Projects: []access.Project{{Members: []string{"group:all"}, CompileSeconds: 300}}}, rp)
+	s, _ := newSyncer(store, osmgt.Static{Grants: []osmgt.Grant{{Tokens: []string{"group:all"}, CompileSeconds: 300}}}, rp)
 	st, err := s.Full(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -224,7 +228,7 @@ func TestFullFailSafePerAccount(t *testing.T) {
 }
 
 func TestFullMassSuspensionGuard(t *testing.T) {
-	// os-mgt-api answers with no projects at all: everybody would be suspended.
+	// os-mgt-api answers no access for everybody: everybody would be suspended.
 	admin := user("root")
 	admin.IsAdmin = true
 	us := []User{admin}
@@ -232,7 +236,7 @@ func TestFullMassSuspensionGuard(t *testing.T) {
 		us = append(us, user(fmt.Sprint("u", i)))
 	}
 	store := newStore(us...)
-	s, sess := newSyncer(store, projects.Static{Projects: []access.Project{}}, roleprovider.Static{})
+	s, sess := newSyncer(store, osmgt.Static{Grants: []osmgt.Grant{}}, roleprovider.Static{})
 	st, err := s.Full(ctx)
 	if !errors.Is(err, ErrMassSuspension) || !st.Aborted || st.Suspend != 10 {
 		t.Fatalf("err %v, stats %+v", err, st)
@@ -270,7 +274,7 @@ func TestGuardThresholds(t *testing.T) {
 	}
 }
 
-func TestOneUsesBudgetAndRefreshesProjects(t *testing.T) {
+func TestOneUsesBudget(t *testing.T) {
 	us := []User{}
 	for i := range 6 {
 		us = append(us, user(fmt.Sprint("u", i)))
@@ -280,15 +284,15 @@ func TestOneUsesBudgetAndRefreshesProjects(t *testing.T) {
 	for i := range 6 {
 		all = append(all, fmt.Sprintf("user:u%d@example.org", i))
 	}
-	src := &switchable{ps: []access.Project{{Members: all, CompileSeconds: 180}}}
+	src := &switchable{grants: []osmgt.Grant{{Tokens: all, CompileSeconds: 180}}}
 	s, _ := newSyncer(store, src, roleprovider.Static{})
 	now := time.Unix(0, 0)
 	s.Now = func() time.Time { return now }
 	if _, err := s.Full(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Budget: max(2, floor(0.5*6)) = 3. The project list empties; four accounts change.
-	src.ps = []access.Project{}
+	// Budget: max(2, floor(0.5*6)) = 3. Nobody has access any more; four accounts change.
+	src.grants = nil
 	now = now.Add(2 * time.Minute)
 	for i := range 4 {
 		if err := s.One(ctx, fmt.Sprint("u", i)); err != nil {
@@ -308,12 +312,12 @@ func TestOneUsesBudgetAndRefreshesProjects(t *testing.T) {
 
 func TestOneFailSafe(t *testing.T) {
 	store := newStore(user("a"))
-	s, _ := newSyncer(store, projects.Static{Err: errors.New("down")}, roleprovider.Static{})
+	s, _ := newSyncer(store, osmgt.Static{Err: errors.New("down")}, roleprovider.Static{})
 	s.eventBudget = 10
 	if err := s.One(ctx, "a"); err == nil || store.users["a"].Suspended {
 		t.Fatalf("err %v, suspended %v", err, store.users["a"].Suspended)
 	}
-	s2, _ := newSyncer(store, projects.Static{Projects: []access.Project{}}, roleprovider.Static{Err: errors.New("down")})
+	s2, _ := newSyncer(store, osmgt.Static{Grants: []osmgt.Grant{}}, roleprovider.Static{Err: errors.New("down")})
 	s2.eventBudget = 10
 	if err := s2.One(ctx, "a"); err == nil || store.users["a"].Suspended {
 		t.Fatalf("err %v, suspended %v", err, store.users["a"].Suspended)
@@ -323,6 +327,18 @@ func TestOneFailSafe(t *testing.T) {
 	}
 }
 
-type switchable struct{ ps []access.Project }
+type switchable struct{ grants []osmgt.Grant }
 
-func (s *switchable) ActiveLatexProjects(context.Context) ([]access.Project, error) { return s.ps, nil }
+func (s *switchable) Access(ctx context.Context, tokens []string) (access.Level, error) {
+	return osmgt.Static{Grants: s.grants}.Access(ctx, tokens)
+}
+
+type counting struct {
+	next  osmgt.Source
+	calls int
+}
+
+func (c *counting) Access(ctx context.Context, tokens []string) (access.Level, error) {
+	c.calls++
+	return c.next.Access(ctx, tokens)
+}

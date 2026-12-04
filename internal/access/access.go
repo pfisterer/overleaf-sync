@@ -1,36 +1,19 @@
-// Package access decides what a person may do in Overleaf from the LaTeX projects of the self-service portal: whoever is a member (any role) of an active LaTeX project has access, and the level is the maximum over all of them.
+// Package access holds what a person may do in Overleaf (Level) and the token spelling both sides compare. The decision itself is os-mgt-api's (GET /v1/areas/latex/access, package osmgt): root admins, and whoever an auto-approve budget of the portal grants LaTeX at once; no LaTeX project is needed.
 package access
 
-import "strings"
-
-// Defaults of the portal's resources, used when a project does not carry a value.
-const (
-	DefaultCompileSeconds = 180
-	DefaultAI             = true
+import (
+	"slices"
+	"strings"
 )
-
-// Project is an active LaTeX project of the portal, as far as this service needs it.
-type Project struct {
-	// ID is only for log lines and tests.
-	ID string
-	// Members are the project's member tokens in the portal's spelling: "user:<email>", "group:<id>" or "group:<id>#<relation>", in any role.
-	Members []string
-	// CompileSeconds is latex-compile-seconds: the time limit of one compile run.
-	CompileSeconds int
-	// AI is latex-ai: the AI assistant is on.
-	AI bool
-}
 
 // Level is what a person gets.
 type Level struct {
-	// Access is false when no active LaTeX project names the person.
+	// Access is false when the portal grants the person no LaTeX.
 	Access bool
-	// CompileSeconds is the maximum over the person's projects.
+	// CompileSeconds is the time limit of one compile run (latex-compile-seconds, the most generous of the person's budgets).
 	CompileSeconds int
-	// AI is true when any of the person's projects allows it.
+	// AI is true when the AI assistant is on (latex-ai).
 	AI bool
-	// Projects is the number of matching projects, for log counts.
-	Projects int
 }
 
 // Canonical spells a token the way both sides compare it: trimmed, lower case, and "group:x#member" as plain "group:x" (the role provider's own rule: member is the relation every member holds).
@@ -65,34 +48,12 @@ func (s TokenSet) Has(token string) bool {
 	return ok
 }
 
-// Compute is the person's level over projects: every project with a member token the person holds counts, the compile time is the largest, the AI assistant is on if any project allows it.
-func Compute(tokens TokenSet, projects []Project) Level {
-	var l Level
-	for _, p := range projects {
-		if !matches(tokens, p.Members) {
-			continue
-		}
-		l.Access = true
-		l.Projects++
-		secs := p.CompileSeconds
-		if secs <= 0 {
-			secs = DefaultCompileSeconds
-		}
-		if secs > l.CompileSeconds {
-			l.CompileSeconds = secs
-		}
-		if p.AI {
-			l.AI = true
-		}
+// List is the set as a sorted list, what os-mgt-api is asked with.
+func (s TokenSet) List() []string {
+	out := make([]string, 0, len(s))
+	for t := range s {
+		out = append(out, t)
 	}
-	return l
-}
-
-func matches(tokens TokenSet, members []string) bool {
-	for _, m := range members {
-		if tokens.Has(m) {
-			return true
-		}
-	}
-	return false
+	slices.Sort(out)
+	return out
 }

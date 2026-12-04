@@ -1,4 +1,4 @@
-// Package syncer brings the Overleaf accounts in line with the LaTeX projects of the portal: a full run over all accounts at start and on every interval, and single accounts as the change stream reports them.
+// Package syncer brings the Overleaf accounts in line with what the portal grants each person in LaTeX (os-mgt-api, package osmgt): a full run over all accounts at start and on every interval, and single accounts as the change stream reports them.
 package syncer
 
 import "github.com/pfisterer/overleaf-sync/internal/access"

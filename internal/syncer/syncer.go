@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/pfisterer/overleaf-sync/internal/access"
-	"github.com/pfisterer/overleaf-sync/internal/projects"
+	"github.com/pfisterer/overleaf-sync/internal/osmgt"
 	"github.com/pfisterer/overleaf-sync/internal/roleprovider"
 	"go.uber.org/zap"
 )
@@ -56,7 +56,6 @@ type Stats struct {
 	Eligible                                    int
 	CompileTimeout, AI, Suspend, Unsuspend      int
 	Unchanged, Failed, SessionsClosed           int
-	Projects                                    int
 	// Lifted counts the suspensions of this service lifted because SUSPEND is off.
 	Lifted          int
 	DryRun, Aborted bool
@@ -66,20 +65,17 @@ type Stats struct {
 type Syncer struct {
 	Store    Store
 	Sessions Sessions
-	Projects projects.Source
-	Roles    roleprovider.Resolver
-	Log      *zap.SugaredLogger
-	DryRun   bool
+	// Access is os-mgt-api's answer per person (GET /v1/areas/latex/access).
+	Access osmgt.Source
+	Roles  roleprovider.Resolver
+	Log    *zap.SugaredLogger
+	DryRun bool
 	// Suspend is the old mode (SUSPEND): accounts without access are suspended. Off, the access hook of Overleaf decides who may log in, this service only sets the features and lifts the suspensions it set itself.
 	Suspend bool
 	Guard   Guard
-	// ProjectsMaxAge is how old the project list may be for a single account; older, it is read again (and the account skipped if that fails).
-	ProjectsMaxAge time.Duration
-	Now            func() time.Time
+	Now     func() time.Time
 
-	mu         sync.Mutex
-	projects   []access.Project
-	projectsAt time.Time
+	mu sync.Mutex
 	// SoonEvery bounds Soon per account (default 10m).
 	SoonEvery time.Duration
 	soonMu    sync.Mutex
@@ -102,7 +98,16 @@ type planned struct {
 	change Change
 }
 
-// Full compares every account. Nothing is written when the project list cannot be read or the guard trips; an account whose tokens cannot be read is left as it is.
+// maxSourceFailures is how many accounts in a row os-mgt-api may fail to answer for before a full run stops: it is down, and asking it for every account would only repeat that.
+const maxSourceFailures = 3
+
+// errSource marks a failure of os-mgt-api, as against one of the role provider.
+type errSource struct{ err error }
+
+func (e errSource) Error() string { return e.err.Error() }
+func (e errSource) Unwrap() error { return e.err }
+
+// Full compares every account. Nothing is written when os-mgt-api fails for several accounts in a row or the guard trips; an account whose tokens or answer cannot be read is left as it is.
 func (s *Syncer) Full(ctx context.Context) (Stats, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -116,16 +121,12 @@ func (s *Syncer) Full(ctx context.Context) (Stats, error) {
 	}
 	st.Users = len(users)
 	if !s.Suspend {
-		// needs no project list: works while os-mgt-api is down
+		// needs no answer of os-mgt-api: works while it is down
 		users = s.liftOwn(ctx, users, &st)
 	}
-	list, err := s.Projects.ActiveLatexProjects(ctx)
-	if err != nil {
-		return st, fmt.Errorf("LaTeX projects unknown, nothing else changed: %w", err)
-	}
-	s.projects, s.projectsAt = list, s.now()
-	st.Projects = len(list)
 	var plan []planned
+	failures, sourceFailed, resolved := 0, 0, 0
+	var lastSourceErr error
 	for _, u := range users {
 		if u.IsAdmin {
 			st.Admins++
@@ -135,9 +136,19 @@ func (s *Syncer) Full(ctx context.Context) (Stats, error) {
 		lvl, err := s.level(ctx, u)
 		if err != nil {
 			st.Unresolved++
-			s.Log.Debugw("tokens unknown, account left as it is", "user", u.ID, "error", err)
+			s.Log.Debugw("access unknown, account left as it is", "user", u.ID, "error", err)
+			var se errSource
+			if errors.As(err, &se) {
+				sourceFailed++
+				lastSourceErr = err
+				if failures++; failures >= maxSourceFailures {
+					return st, fmt.Errorf("LaTeX access unknown for %d accounts in a row, nothing else changed: %w", failures, err)
+				}
+			}
 			continue
 		}
+		failures = 0
+		resolved++
 		if lvl.Access {
 			st.Access++
 		} else {
@@ -150,6 +161,9 @@ func (s *Syncer) Full(ctx context.Context) (Stats, error) {
 		}
 		plan = append(plan, planned{user: u, level: lvl, change: c})
 	}
+	if resolved == 0 && sourceFailed > 0 {
+		return st, fmt.Errorf("LaTeX access unknown for every account, nothing else changed: %w", lastSourceErr)
+	}
 	suspend := 0
 	for _, p := range plan {
 		if p.change.Suspend {
@@ -159,7 +173,7 @@ func (s *Syncer) Full(ctx context.Context) (Stats, error) {
 	if s.Guard.Trips(suspend, st.Eligible) {
 		st.Aborted = true
 		st.Suspend = suspend
-		s.Log.Errorw("ALARM: full run would suspend too many accounts, nothing changed", "would_suspend", suspend, "eligible", st.Eligible, "fraction", s.Guard.Fraction, "min", s.Guard.Min, "projects", st.Projects, "unresolved", st.Unresolved)
+		s.Log.Errorw("ALARM: full run would suspend too many accounts, nothing changed", "would_suspend", suspend, "eligible", st.Eligible, "fraction", s.Guard.Fraction, "min", s.Guard.Min, "unresolved", st.Unresolved)
 		return st, ErrMassSuspension
 	}
 	for _, p := range plan {
@@ -173,20 +187,13 @@ func (s *Syncer) Full(ctx context.Context) (Stats, error) {
 func (s *Syncer) One(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.projectsAt.IsZero() || s.now().Sub(s.projectsAt) > s.ProjectsMaxAge {
-		list, err := s.Projects.ActiveLatexProjects(ctx)
-		if err != nil {
-			return fmt.Errorf("LaTeX projects unknown, account left as it is: %w", err)
-		}
-		s.projects, s.projectsAt = list, s.now()
-	}
 	u, ok, err := s.Store.User(ctx, id)
 	if err != nil || !ok {
 		return err
 	}
 	lvl, err := s.level(ctx, u)
 	if err != nil {
-		return fmt.Errorf("tokens unknown, account left as it is: %w", err)
+		return fmt.Errorf("access unknown, account left as it is: %w", err)
 	}
 	c := s.decide(u, lvl)
 	if c.Empty() {
@@ -268,7 +275,11 @@ func (s *Syncer) level(ctx context.Context, u User) (access.Level, error) {
 	if err != nil {
 		return access.Level{}, err
 	}
-	return access.Compute(access.NewTokenSet(u.Email, tokens), s.projects), nil
+	lvl, err := s.Access.Access(ctx, access.NewTokenSet(u.Email, tokens).List())
+	if err != nil {
+		return access.Level{}, errSource{err}
+	}
+	return lvl, nil
 }
 
 func (s *Syncer) apply(ctx context.Context, p planned, st *Stats) {

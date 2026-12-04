@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/pfisterer/overleaf-sync/internal/access"
-	"github.com/pfisterer/overleaf-sync/internal/projects"
+	"github.com/pfisterer/overleaf-sync/internal/osmgt"
 	"github.com/pfisterer/overleaf-sync/internal/roleprovider"
 )
 
@@ -31,7 +31,7 @@ func TestFullWithoutSuspendLiftsOnlyOwnSuspensions(t *testing.T) {
 	byHand := user("hand")
 	byHand.Suspended = true
 	store := newStore(user("a"), user("none"), bySync, byHand)
-	ps := projects.Static{Projects: []access.Project{{Members: []string{"user:a@example.org"}, CompileSeconds: 300}}}
+	ps := osmgt.Static{Grants: []osmgt.Grant{{Tokens: []string{"user:a@example.org"}, CompileSeconds: 300}}}
 	s, sess := newSyncer(store, ps, roleprovider.Static{})
 	s.Suspend = false
 	st, err := s.Full(ctx)
@@ -55,18 +55,18 @@ func TestFullWithoutSuspendLiftsOnlyOwnSuspensions(t *testing.T) {
 	}
 }
 
-func TestFullWithoutSuspendLiftsEvenWhenProjectsUnknown(t *testing.T) {
+func TestFullWithoutSuspendLiftsEvenWhenAccessUnknown(t *testing.T) {
 	bySync := user("sync")
 	bySync.Suspended, bySync.SuspendedBySync = true, true
 	store := newStore(bySync, user("b"))
-	s, _ := newSyncer(store, projects.Static{Err: errors.New("os-mgt-api down")}, roleprovider.Static{})
+	s, _ := newSyncer(store, osmgt.Static{Err: errors.New("os-mgt-api down")}, roleprovider.Static{})
 	s.Suspend = false
 	st, err := s.Full(ctx)
 	if err == nil {
-		t.Fatal("want the error of the project list")
+		t.Fatal("want the error of os-mgt-api")
 	}
 	if store.users["sync"].Suspended || st.Lifted != 1 || store.applied != 1 {
-		t.Fatalf("lifting needs no project list: %+v, applied %d", st, store.applied)
+		t.Fatalf("lifting needs no answer of os-mgt-api: %+v, applied %d", st, store.applied)
 	}
 }
 
@@ -74,7 +74,7 @@ func TestFullWithoutSuspendDryRunLiftsNothing(t *testing.T) {
 	bySync := user("sync")
 	bySync.Suspended, bySync.SuspendedBySync = true, true
 	store := newStore(bySync)
-	s, _ := newSyncer(store, projects.Static{Projects: []access.Project{}}, roleprovider.Static{})
+	s, _ := newSyncer(store, osmgt.Static{Grants: []osmgt.Grant{}}, roleprovider.Static{})
 	s.Suspend, s.DryRun = false, true
 	st, err := s.Full(ctx)
 	if err != nil {
@@ -87,7 +87,7 @@ func TestFullWithoutSuspendDryRunLiftsNothing(t *testing.T) {
 
 func TestOneWithoutSuspendNeverSuspends(t *testing.T) {
 	store := newStore(user("a"))
-	s, sess := newSyncer(store, projects.Static{Projects: []access.Project{}}, roleprovider.Static{})
+	s, sess := newSyncer(store, osmgt.Static{Grants: []osmgt.Grant{}}, roleprovider.Static{})
 	s.Suspend = false
 	s.eventBudget = 10
 	if err := s.One(ctx, "a"); err != nil {
@@ -100,7 +100,7 @@ func TestOneWithoutSuspendNeverSuspends(t *testing.T) {
 
 func TestSoonHandlesAnAccountOncePerInterval(t *testing.T) {
 	store := newStore(user("a"))
-	ps := projects.Static{Projects: []access.Project{{Members: []string{"user:a@example.org"}, CompileSeconds: 240}}}
+	ps := osmgt.Static{Grants: []osmgt.Grant{{Tokens: []string{"user:a@example.org"}, CompileSeconds: 240}}}
 	s, _ := newSyncer(store, ps, roleprovider.Static{})
 	s.Suspend = false
 	now := time.Unix(1000, 0)

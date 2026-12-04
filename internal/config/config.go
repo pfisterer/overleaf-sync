@@ -24,10 +24,9 @@ type Config struct {
 	RedisPassword string
 	// PublishOnIndividualChannels mirrors Overleaf's setting of the same name (PUBLISH_ON_INDIVIDUAL_CHANNELS).
 	PublishOnIndividualChannels bool
-	// OsmgtURL and OsmgtToken read the LaTeX projects from openstack-management-api (OSMGT_URL, OSMGT_TOKEN). ProjectsFile instead reads them from a file in the same format (PROJECTS_FILE), for a dry run without os-mgt-api; it wins when set.
-	OsmgtURL     string
-	OsmgtToken   string
-	ProjectsFile string
+	// OsmgtURL and OsmgtToken ask openstack-management-api what a person may do in Overleaf (OSMGT_URL, OSMGT_TOKEN: a service read token; GET /v1/areas/latex/access).
+	OsmgtURL   string
+	OsmgtToken string
 	// RoleProviderURL and RoleProviderToken resolve a person's groups (ROLE_PROVIDER_URL, ROLE_PROVIDER_TOKEN: a resolve token).
 	RoleProviderURL   string
 	RoleProviderToken string
@@ -39,15 +38,15 @@ type Config struct {
 	DryRun bool
 	// Watch follows the change stream of users between full runs (WATCH, default true); only in the suspension mode, without it nothing needs to be handled at once.
 	Watch bool
-	// Suspend is the old mode (SUSPEND, default false): accounts without a LaTeX project are suspended, with the change stream. Off, Overleaf's access hook decides at login (HOOK_TOKEN), and every full run lifts the suspensions this service set.
+	// Suspend is the old mode (SUSPEND, default false): accounts without access are suspended, with the change stream. Off, Overleaf's access hook decides at login (HOOK_TOKEN), and every full run lifts the suspensions this service set.
 	Suspend bool
 	// HookAddr is where the access hook listens (HOOK_ADDR, default :8080); HookToken is the Bearer token Overleaf sends (HOOK_TOKEN); without it the hook is off.
 	HookAddr  string
 	HookToken string
-	// HookProjectsMaxAge is how long the hook keeps the project list (HOOK_PROJECTS_MAX_AGE, default 3m); a person without access by it makes it read again, at most every HOOK_PROJECTS_MIN_REFRESH (default 15s). When os-mgt-api fails, a list younger than HOOK_PROJECTS_STALE_MAX (default 15m) still answers.
-	HookProjectsMaxAge     time.Duration
-	HookProjectsMinRefresh time.Duration
-	HookProjectsStaleMax   time.Duration
+	// HookAccessMaxAge is how long the hook keeps a person's allow (HOOK_ACCESS_MAX_AGE, default 3m); a deny is kept only HOOK_ACCESS_MIN_REFRESH (default 15s), which also bounds how often a failing source is asked for the same person. When os-mgt-api or the role provider fails, an answer younger than HOOK_ACCESS_STALE_MAX (default 15m) still holds.
+	HookAccessMaxAge     time.Duration
+	HookAccessMinRefresh time.Duration
+	HookAccessStaleMax   time.Duration
 	// PortalURL is where a deny sends the person (PORTAL_URL, default https://self-service.dhbw.cloud).
 	PortalURL string
 	// GuardFraction and GuardMin: a full run that would suspend more than GuardFraction of the active non-admin accounts and more than GuardMin of them changes nothing (MASS_GUARD_FRACTION, default 0.5; MASS_GUARD_MIN, default 2).
@@ -71,7 +70,6 @@ func Load() (Config, error) {
 		PublishOnIndividualChannels: envconf.Bool("PUBLISH_ON_INDIVIDUAL_CHANNELS", false),
 		OsmgtURL:                    envconf.String("OSMGT_URL", ""),
 		OsmgtToken:                  envconf.String("OSMGT_TOKEN", ""),
-		ProjectsFile:                envconf.String("PROJECTS_FILE", ""),
 		RoleProviderURL:             envconf.String("ROLE_PROVIDER_URL", ""),
 		RoleProviderToken:           envconf.String("ROLE_PROVIDER_TOKEN", ""),
 		DryRun:                      envconf.Bool("DRY_RUN", true),
@@ -89,13 +87,13 @@ func Load() (Config, error) {
 	if c.HTTPTimeout, err = duration("HTTP_TIMEOUT", 10*time.Second); err != nil {
 		return c, err
 	}
-	if c.HookProjectsMaxAge, err = duration("HOOK_PROJECTS_MAX_AGE", 3*time.Minute); err != nil {
+	if c.HookAccessMaxAge, err = duration("HOOK_ACCESS_MAX_AGE", 3*time.Minute); err != nil {
 		return c, err
 	}
-	if c.HookProjectsMinRefresh, err = duration("HOOK_PROJECTS_MIN_REFRESH", 15*time.Second); err != nil {
+	if c.HookAccessMinRefresh, err = duration("HOOK_ACCESS_MIN_REFRESH", 15*time.Second); err != nil {
 		return c, err
 	}
-	if c.HookProjectsStaleMax, err = duration("HOOK_PROJECTS_STALE_MAX", 15*time.Minute); err != nil {
+	if c.HookAccessStaleMax, err = duration("HOOK_ACCESS_STALE_MAX", 15*time.Minute); err != nil {
 		return c, err
 	}
 	if c.GuardFraction, err = strconv.ParseFloat(envconf.String("MASS_GUARD_FRACTION", "0.5"), 64); err != nil {
@@ -118,8 +116,8 @@ func duration(key string, def time.Duration) (time.Duration, error) {
 
 func (c Config) validate() error {
 	var errs []error
-	if c.ProjectsFile == "" && (c.OsmgtURL == "" || c.OsmgtToken == "") {
-		errs = append(errs, errors.New("OSMGT_URL and OSMGT_TOKEN (or PROJECTS_FILE) are required"))
+	if c.OsmgtURL == "" || c.OsmgtToken == "" {
+		errs = append(errs, errors.New("OSMGT_URL and OSMGT_TOKEN are required"))
 	}
 	if c.RoleProviderURL == "" || c.RoleProviderToken == "" {
 		errs = append(errs, errors.New("ROLE_PROVIDER_URL and ROLE_PROVIDER_TOKEN are required"))
@@ -143,10 +141,10 @@ func (c Config) validate() error {
 func (c Config) LogFields() []any {
 	return []any{
 		"mongo_uri", redact.ConnString(c.MongoURI), "mongo_db", c.MongoDB, "redis_addr", c.RedisAddr, "redis_password", redact.Secret(c.RedisPassword),
-		"osmgt_url", c.OsmgtURL, "osmgt_token", redact.Secret(c.OsmgtToken), "projects_file", c.ProjectsFile,
+		"osmgt_url", c.OsmgtURL, "osmgt_token", redact.Secret(c.OsmgtToken),
 		"role_provider_url", c.RoleProviderURL, "role_provider_token", redact.Secret(c.RoleProviderToken),
 		"interval", c.Interval.String(), "http_timeout", c.HTTPTimeout.String(), "dry_run", c.DryRun, "watch", c.Watch, "suspend", c.Suspend,
-		"hook_addr", c.HookAddr, "hook_token", redact.Secret(c.HookToken), "hook_projects_max_age", c.HookProjectsMaxAge.String(), "portal_url", c.PortalURL,
+		"hook_addr", c.HookAddr, "hook_token", redact.Secret(c.HookToken), "hook_access_max_age", c.HookAccessMaxAge.String(), "portal_url", c.PortalURL,
 		"mass_guard_fraction", c.GuardFraction, "mass_guard_min", c.GuardMin, "publish_on_individual_channels", c.PublishOnIndividualChannels,
 	}
 }
