@@ -58,7 +58,7 @@ type wireProject struct {
 	AI              *int     `json:"ai"`
 }
 
-// Decode turns the endpoint's answer, {"projects":[…]}, into projects. The endpoint sends only active projects; one with another status set is left out all the same. A malformed answer, or one without the key projects, is an error, never an empty list: an empty world would read as "nobody has access".
+// Decode turns the endpoint's answer, {"projects":[…]}, into projects. The endpoint sends only active projects (status approved or change_pending) and decides that alone: a filter by status here would drop projects whenever the portal names a new status, and an empty list suspends people. A malformed answer, or one without the key projects, is an error, never an empty list: an empty world would read as "nobody has access".
 func Decode(body []byte) ([]access.Project, error) {
 	var wrapped struct {
 		Projects *[]wireProject `json:"projects"`
@@ -71,9 +71,6 @@ func Decode(body []byte) ([]access.Project, error) {
 	}
 	out := make([]access.Project, 0, len(*wrapped.Projects))
 	for _, w := range *wrapped.Projects {
-		if w.Status != "" && !strings.EqualFold(w.Status, "active") {
-			continue
-		}
 		p := access.Project{ID: w.ID, Members: w.AuthorizedUsers, CompileSeconds: access.DefaultCompileSeconds, AI: access.DefaultAI}
 		if w.CompileSeconds != nil {
 			p.CompileSeconds = *w.CompileSeconds

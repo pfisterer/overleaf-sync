@@ -9,9 +9,9 @@ import (
 )
 
 const sample = `{"projects":[
- {"id":"p1","name":"Thesis","status":"active","termination_date":null,"authorized_users":["user:a@example.org","group:kurs-1#studierende"],"compile_seconds":300,"ai":0},
- {"id":"p2","name":"Defaults","status":"active","authorized_users":["group:g"]},
- {"id":"p3","name":"Old","status":"released","authorized_users":["user:b@example.org"],"compile_seconds":900,"ai":1}
+ {"id":"p1","name":"Thesis","status":"approved","termination_date":null,"authorized_users":["user:a@example.org","group:kurs-1#studierende"],"compile_seconds":300,"ai":0},
+ {"id":"p2","name":"Defaults","status":"change_pending","authorized_users":["group:g"]},
+ {"id":"p3","name":"Ending","status":"approved","termination_date":"2027-01-31","authorized_users":["user:b@example.org"],"compile_seconds":900,"ai":1}
 ]}`
 
 func TestDecode(t *testing.T) {
@@ -19,8 +19,8 @@ func TestDecode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ps) != 2 {
-		t.Fatalf("got %d projects, want 2 (inactive left out)", len(ps))
+	if len(ps) != 3 {
+		t.Fatalf("got %d projects, want all 3: the endpoint selects, not the client", len(ps))
 	}
 	if ps[0].CompileSeconds != 300 || ps[0].AI || len(ps[0].Members) != 2 {
 		t.Errorf("p1 = %+v", ps[0])
@@ -51,7 +51,7 @@ func TestHTTP(t *testing.T) {
 	}))
 	defer srv.Close()
 	ps, err := NewHTTP(srv.URL+"/", "tok", 5*time.Second).ActiveLatexProjects(context.Background())
-	if err != nil || len(ps) != 2 {
+	if err != nil || len(ps) != 3 {
 		t.Fatalf("got %v, %v", ps, err)
 	}
 	if _, err := NewHTTP(srv.URL, "wrong", 5*time.Second).ActiveLatexProjects(context.Background()); err == nil {
