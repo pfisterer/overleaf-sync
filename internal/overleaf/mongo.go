@@ -180,3 +180,45 @@ func (m *Mongo) Record(ctx context.Context, r accounts.Record) error {
 func (m *Mongo) Ping(ctx context.Context) error {
 	return m.DB.Client().Ping(ctx, nil)
 }
+
+// ProjectTimes reads every project in the collection projects (active, archived and trashed) with only its id and activity times, for the project counts.
+func (m *Mongo) ProjectTimes(ctx context.Context) ([]accounts.Project, error) {
+	cur, err := m.DB.Collection("projects").Find(ctx, bson.D{}, options.Find().SetProjection(bson.D{{Key: "lastUpdated", Value: 1}, {Key: "lastOpened", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	var docs []struct {
+		ID          bson.ObjectID `bson:"_id"`
+		LastUpdated time.Time     `bson:"lastUpdated"`
+		LastOpened  time.Time     `bson:"lastOpened"`
+	}
+	if err := cur.All(ctx, &docs); err != nil {
+		return nil, err
+	}
+	out := make([]accounts.Project, 0, len(docs))
+	for _, d := range docs {
+		out = append(out, accounts.Project{ID: d.ID.Hex(), Created: d.ID.Timestamp().UTC(), LastUpdated: d.LastUpdated, LastOpened: d.LastOpened})
+	}
+	return out, nil
+}
+
+// DeletedProjectTimes reads the id and creation time of every deleted project (collection deletedProjects, deleterData.deletedProjectId; it stays after Overleaf expired the project), for the project counts.
+func (m *Mongo) DeletedProjectTimes(ctx context.Context) ([]accounts.Project, error) {
+	cur, err := m.DB.Collection("deletedProjects").Find(ctx, bson.D{{Key: "deleterData.deletedProjectId", Value: bson.D{{Key: "$type", Value: "objectId"}}}}, options.Find().SetProjection(bson.D{{Key: "deleterData.deletedProjectId", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	var docs []struct {
+		Data struct {
+			ID bson.ObjectID `bson:"deletedProjectId"`
+		} `bson:"deleterData"`
+	}
+	if err := cur.All(ctx, &docs); err != nil {
+		return nil, err
+	}
+	out := make([]accounts.Project, 0, len(docs))
+	for _, d := range docs {
+		out = append(out, accounts.Project{ID: d.Data.ID.Hex(), Created: d.Data.ID.Timestamp().UTC()})
+	}
+	return out, nil
+}

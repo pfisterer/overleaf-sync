@@ -74,8 +74,11 @@ func main() {
 		log.Warn("NOTIFY_URL not set: no cleanup of inactive projects and accounts")
 	}
 
-	// One port for the access hook, /healthz and the cleanup's /metrics (Docker network only).
+	// One port for the access hook, /healthz and /metrics (cleanup counters and project counts; Docker network only).
 	metrics := accounts.NewMetrics()
+	// Project counts (aggregate only) for /metrics, read from Mongo every PROJECT_STATS_INTERVAL and cached, never per scrape.
+	metrics.Projects = &accounts.ProjectStats{Store: store, Interval: cfg.ProjectStatsInterval}
+	go metrics.Projects.Run(ctx, func(err error) { log.Warnw("project counts not refreshed", "error", err) })
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", metrics)
 	if cfg.HookToken != "" {

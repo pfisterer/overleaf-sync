@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// Metrics are the cleanup's counters in the Prometheus text format (GET /metrics on the hook's port, scraped on the Docker network): what it did since the start (only real actions, never a dry run's), and the counts and outcome of the last pass.
+// Metrics are the cleanup's counters in the Prometheus text format (GET /metrics on the hook's port, scraped on the Docker network): what it did since the start (only real actions, never a dry run's), and the counts and outcome of the last pass; with Projects also the cached project counts.
 type Metrics struct {
 	mu       sync.Mutex
 	actions  map[string]float64
@@ -18,6 +18,8 @@ type Metrics struct {
 	dryRun   bool
 	passes   float64
 	failures float64
+	// Projects adds the project counts (projectstats.go) when set.
+	Projects *ProjectStats
 }
 
 // NewMetrics returns empty metrics.
@@ -53,6 +55,9 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	if m.Projects != nil {
+		m.Projects.WriteMetrics(w)
+	}
 	fmt.Fprintln(w, "# HELP overleaf_sync_cleanup_actions_total What the cleanup did since the start (dry runs not counted).")
 	fmt.Fprintln(w, "# TYPE overleaf_sync_cleanup_actions_total counter")
 	keys := make([]string, 0, len(m.actions))

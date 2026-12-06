@@ -28,6 +28,8 @@ type Config struct {
 	RoleProviderToken string
 	// Interval is the time between two full runs (SYNC_INTERVAL, a Go duration, default 15m).
 	Interval time.Duration
+	// ProjectStatsInterval is the time between two readings of the project counts for /metrics (PROJECT_STATS_INTERVAL, default 5m).
+	ProjectStatsInterval time.Duration
 	// HTTPTimeout bounds every call of os-mgt-api and the role provider (HTTP_TIMEOUT, default 10s).
 	HTTPTimeout time.Duration
 	// HookAddr is where the access hook listens (HOOK_ADDR, default :8080); HookToken is the Bearer token Overleaf sends (HOOK_TOKEN); without it the hook is off.
@@ -104,6 +106,9 @@ func Load() (Config, error) {
 	if c.Interval, err = duration("SYNC_INTERVAL", 15*time.Minute); err != nil {
 		return c, err
 	}
+	if c.ProjectStatsInterval, err = duration("PROJECT_STATS_INTERVAL", 5*time.Minute); err != nil {
+		return c, err
+	}
 	if c.HTTPTimeout, err = duration("HTTP_TIMEOUT", 10*time.Second); err != nil {
 		return c, err
 	}
@@ -159,6 +164,9 @@ func (c Config) validate() error {
 	if c.Interval < time.Minute {
 		errs = append(errs, errors.New("SYNC_INTERVAL must be at least 1m"))
 	}
+	if c.ProjectStatsInterval < time.Minute {
+		errs = append(errs, errors.New("PROJECT_STATS_INTERVAL must be at least 1m"))
+	}
 	if c.HookToken != "" && len(c.HookToken) < 16 {
 		errs = append(errs, errors.New("HOOK_TOKEN must be at least 16 characters"))
 	}
@@ -191,7 +199,7 @@ func (c Config) LogFields() []any {
 		"mongo_uri", redact.ConnString(c.MongoURI), "mongo_db", c.MongoDB,
 		"osmgt_url", c.OsmgtURL, "osmgt_token", redact.Secret(c.OsmgtToken),
 		"role_provider_url", c.RoleProviderURL, "role_provider_token", redact.Secret(c.RoleProviderToken),
-		"interval", c.Interval.String(), "http_timeout", c.HTTPTimeout.String(),
+		"interval", c.Interval.String(), "project_stats_interval", c.ProjectStatsInterval.String(), "http_timeout", c.HTTPTimeout.String(),
 		"hook_addr", c.HookAddr, "hook_token", redact.Secret(c.HookToken), "hook_access_max_age", c.HookAccessMaxAge.String(), "portal_url", c.PortalURL,
 		"llm_user_key_url", c.LLMUserKeyURL, "llm_app_token", redact.Secret(c.LLMAppToken), "llm_user_key_timeout", c.LLMUserKeyTimeout.String(),
 		"cleanup", c.CleanupEnabled(), "cleanup_dry_run", c.CleanupDryRun, "notify_url", c.NotifyURL, "notify_token", redact.Secret(c.NotifyToken),

@@ -39,6 +39,8 @@ After each successful full run, with `NOTIFY_URL` set (rules decided 04.12.2026)
 
 Metrics (since 0.5.1): `GET /metrics` on `HOOK_ADDR` (Prometheus text, on the Docker network; the port is not published): `overleaf_sync_cleanup_actions_total{action="warned|deleted|reset|accounts_deleted"}` (real actions since the start, dry runs not counted), `overleaf_sync_cleanup_passes_total`, `overleaf_sync_cleanup_failed_passes_total`, `overleaf_sync_cleanup_last_pass_timestamp_seconds`, `overleaf_sync_cleanup_last_pass_success`, `overleaf_sync_cleanup_dry_run` and `overleaf_sync_cleanup_last_pass{count=…}` with the counts of the log line.
 
+Project counts (since 0.7.0), aggregate only, no ids, names or people in any label; read from Mongo at start and every `PROJECT_STATS_INTERVAL` (5 minutes) and cached, a scrape never reaches Mongo: `overleaf_projects{state="all"}` (every project in the collection `projects`: active, archived and trashed count, since trashing and archiving are per-person flags; deleted projects in `deletedProjects` do not), `overleaf_projects{state="active_1d|active_7d|active_30d"}` (opened or changed within the window, the activity of the cleanup: latest of `lastUpdated` and `lastOpened`, the creation if neither is set), `overleaf_projects_created{window="1d|7d|30d"}` (created within the rolling window; the creation time is the timestamp of the project's ObjectId, Overleaf keeps no creation field; projects deleted since count too, through `deletedProjects.deleterData.deletedProjectId`, each project once), `overleaf_projects_refresh_timestamp_seconds` and `overleaf_projects_refresh_failures_total` (a failed refresh keeps the last counts).
+
 Needs the fork 6.3.4-dhbw.7 or later with `CLEANUP_API_TOKEN` (same value on both sides) and a sender token of the notification service (`NOTIFY_TOKEN`, sender name `overleaf-sync`).
 
 ## Configuration
@@ -50,6 +52,7 @@ Needs the fork 6.3.4-dhbw.7 or later with `CLEANUP_API_TOKEN` (same value on bot
 | `OSMGT_URL` / `OSMGT_TOKEN` | — | openstack-management-api (0.8.100 or later for `storage_mb`, `GET /v1/areas/latex/access`) and its service read token |
 | `ROLE_PROVIDER_URL` / `ROLE_PROVIDER_TOKEN` | — | Role provider and a resolve token |
 | `SYNC_INTERVAL` | `15m` | Time between full runs (Go duration, at least 1m) |
+| `PROJECT_STATS_INTERVAL` | `5m` | Time between two readings of the project counts for `/metrics` (at least 1m) |
 | `HTTP_TIMEOUT` | `10s` | Time limit of every call of os-mgt-api and the role provider |
 | `HOOK_TOKEN` | empty | Bearer token of the access hook (at least 16 characters); empty: no hook |
 | `HOOK_ADDR` | `:8080` | Where the access hook listens |
