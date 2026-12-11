@@ -65,7 +65,7 @@ func main() {
 			Overleaf: overleaf.NewAPI(cfg.OverleafURL, cfg.CleanupAPIToken, 2*time.Minute),
 			Notify:   notify.New(cfg.NotifyURL, cfg.NotifyToken, cfg.HTTPTimeout),
 			Policy: accounts.CleanupPolicy{
-				DryRun: cfg.CleanupDryRun, InactiveAfter: cfg.CleanupInactiveAfter, DeleteAfter: cfg.CleanupDeleteAfter,
+				DryRun: cfg.CleanupDryRun, InactiveAfter: cfg.CleanupInactiveAfter, DeleteAfter: cfg.CleanupDeleteAfter, NoAccessInactiveAfter: cfg.CleanupNoAccessInactiveAfter, NoAccessDeleteAfter: cfg.CleanupNoAccessDeleteAfter,
 				MaxWarnings: cfg.CleanupMaxWarnings, MaxProjectDeletions: cfg.CleanupMaxProjectDeletions, MaxAccountDeletions: cfg.CleanupMaxAccountDeletions,
 				ProjectURL: cfg.OverleafPublicURL + "/project", Expire: cfg.CleanupExpire,
 			},

@@ -59,6 +59,9 @@ type Config struct {
 	// CleanupInactiveAfter is the time without activity before the warning, CleanupDeleteAfter the time after it before the deletion (CLEANUP_INACTIVE_AFTER, CLEANUP_DELETE_AFTER: a Go duration or a number of days such as 90d; default 90d each).
 	CleanupInactiveAfter time.Duration
 	CleanupDeleteAfter   time.Duration
+	// CleanupNoAccessInactiveAfter / CleanupNoAccessDeleteAfter are the shorter periods for projects whose owner has no access any more (CLEANUP_NO_ACCESS_INACTIVE_AFTER, CLEANUP_NO_ACCESS_DELETE_AFTER, default 30d each; 0 = the normal periods).
+	CleanupNoAccessInactiveAfter time.Duration
+	CleanupNoAccessDeleteAfter   time.Duration
 	// Caps per pass (CLEANUP_MAX_WARNINGS 100, CLEANUP_MAX_PROJECT_DELETIONS 20, CLEANUP_MAX_ACCOUNT_DELETIONS 20).
 	CleanupMaxWarnings         int
 	CleanupMaxProjectDeletions int
@@ -128,6 +131,12 @@ func Load() (Config, error) {
 		return c, err
 	}
 	if c.CleanupDeleteAfter, err = duration("CLEANUP_DELETE_AFTER", 90*24*time.Hour); err != nil {
+		return c, err
+	}
+	if c.CleanupNoAccessInactiveAfter, err = duration("CLEANUP_NO_ACCESS_INACTIVE_AFTER", 30*24*time.Hour); err != nil {
+		return c, err
+	}
+	if c.CleanupNoAccessDeleteAfter, err = duration("CLEANUP_NO_ACCESS_DELETE_AFTER", 30*24*time.Hour); err != nil {
 		return c, err
 	}
 	return c, c.validate()
@@ -204,7 +213,7 @@ func (c Config) LogFields() []any {
 		"llm_user_key_url", c.LLMUserKeyURL, "llm_app_token", redact.Secret(c.LLMAppToken), "llm_user_key_timeout", c.LLMUserKeyTimeout.String(),
 		"cleanup", c.CleanupEnabled(), "cleanup_dry_run", c.CleanupDryRun, "notify_url", c.NotifyURL, "notify_token", redact.Secret(c.NotifyToken),
 		"overleaf_url", c.OverleafURL, "cleanup_api_token", redact.Secret(c.CleanupAPIToken), "overleaf_public_url", c.OverleafPublicURL,
-		"cleanup_inactive_after", c.CleanupInactiveAfter.String(), "cleanup_delete_after", c.CleanupDeleteAfter.String(),
+		"cleanup_inactive_after", c.CleanupInactiveAfter.String(), "cleanup_delete_after", c.CleanupDeleteAfter.String(), "cleanup_no_access_inactive_after", c.CleanupNoAccessInactiveAfter.String(), "cleanup_no_access_delete_after", c.CleanupNoAccessDeleteAfter.String(),
 		"cleanup_max_warnings", c.CleanupMaxWarnings, "cleanup_max_project_deletions", c.CleanupMaxProjectDeletions, "cleanup_max_account_deletions", c.CleanupMaxAccountDeletions, "cleanup_expire", c.CleanupExpire,
 	}
 }

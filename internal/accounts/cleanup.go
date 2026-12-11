@@ -74,12 +74,14 @@ type Deleter interface {
 	Expire(ctx context.Context) error
 }
 
-// CleanupPolicy are the cleanup's rules (decided 04.12.2026): a project nobody touched for InactiveAfter gets one warning to its owner and writers; untouched for DeleteAfter more it is soft-deleted; an account without access and without projects is deleted.
+// CleanupPolicy are the cleanup's rules (decided 04.12.2026, shorter periods for owners without access 11.12.2026): a project nobody touched for InactiveAfter gets one warning to its owner and writers; untouched for DeleteAfter more it is soft-deleted; an account without access and without projects is deleted.
 type CleanupPolicy struct {
 	// DryRun only counts: no warning, no mark, no deletion.
 	DryRun bool
 	// InactiveAfter is the time without activity before the warning (3 months); DeleteAfter the time after the warning before the deletion (3 months).
 	InactiveAfter, DeleteAfter time.Duration
+	// NoAccessInactiveAfter and NoAccessDeleteAfter replace them for a project whose owner no longer has access (decided 11.12.2026: 30 + 30 days), so the projects and then the accounts of people who left go sooner; 0 keeps the normal period. A project warned this way whose owner has access again by the due date is not deleted: its mark is cleared and the normal periods apply.
+	NoAccessInactiveAfter, NoAccessDeleteAfter time.Duration
 	// MaxWarnings, MaxProjectDeletions and MaxAccountDeletions cap one pass; what is left waits for the next pass.
 	MaxWarnings, MaxProjectDeletions, MaxAccountDeletions int
 	// ProjectURL is the link to a project, ProjectURL + id (https://sharelatex.services.dhbw.cloud/project/).
@@ -91,13 +93,15 @@ type CleanupPolicy struct {
 // CleanupStats are the counts of one pass, what the log says about it. In a dry run Warned, Deleted and AccountsDeleted count what would have happened.
 type CleanupStats struct {
 	Projects, Inactive, Warned, WarnSkipped, Due, Deleted, Kept, Reset int
-	Accounts, NoAccess, AccountsDeleted, AccessUnknown                 int
-	Capped                                                             bool
+	// WarnedNoAccess counts the warnings with the shorter periods (owner without access), Regained the short marks cleared because the owner has access again.
+	WarnedNoAccess, Regained                           int
+	Accounts, NoAccess, AccountsDeleted, AccessUnknown int
+	Capped                                             bool
 }
 
 // Fields are the counts as log fields.
 func (s CleanupStats) Fields() []any {
-	return []any{"projects", s.Projects, "inactive", s.Inactive, "warned", s.Warned, "warn_skipped", s.WarnSkipped, "due", s.Due, "deleted", s.Deleted, "kept", s.Kept, "reset", s.Reset, "accounts_candidates", s.Accounts, "accounts_no_access", s.NoAccess, "accounts_deleted", s.AccountsDeleted, "access_unknown", s.AccessUnknown, "capped", s.Capped}
+	return []any{"projects", s.Projects, "inactive", s.Inactive, "warned", s.Warned, "warn_skipped", s.WarnSkipped, "due", s.Due, "deleted", s.Deleted, "kept", s.Kept, "reset", s.Reset, "warned_no_access", s.WarnedNoAccess, "regained", s.Regained, "accounts_candidates", s.Accounts, "accounts_no_access", s.NoAccess, "accounts_deleted", s.AccountsDeleted, "access_unknown", s.AccessUnknown, "capped", s.Capped}
 }
 
 // Cleanup is the job over projects and accounts, run after each full run.
@@ -139,6 +143,7 @@ func (c *Cleanup) Run(ctx context.Context) (CleanupStats, error) {
 		return st, fmt.Errorf("projects unreadable: %w", err)
 	}
 	st.Projects = len(projects)
+	owners := ownerAccess{c: c, byID: byID, known: map[string]bool{}}
 	warned, deleted := 0, 0
 	for _, p := range projects {
 		act := p.LastActivity()
@@ -154,20 +159,47 @@ func (c *Cleanup) Run(ctx context.Context) (CleanupStats, error) {
 			}
 			continue
 		}
+		inactiveAfter, deleteAfter := c.Policy.InactiveAfter, c.Policy.DeleteAfter
+		if p.Mark == nil && c.shortPolicy() && now.Sub(act) >= min(c.Policy.NoAccessInactiveAfter, inactiveAfter) {
+			if noAccess, known := owners.noAccess(ctx, p.OwnerID); known && noAccess {
+				inactiveAfter, deleteAfter = c.Policy.NoAccessInactiveAfter, c.noAccessDeleteAfter()
+			}
+		}
+		if p.Mark != nil && !now.Before(p.Mark.DueAt) && c.shortPolicy() && p.Mark.DueAt.Sub(p.Mark.WarnedAt) < c.Policy.DeleteAfter {
+			// Warned with the shorter periods: only delete while the owner still has no access.
+			noAccess, known := owners.noAccess(ctx, p.OwnerID)
+			if !known {
+				st.Due++
+				st.Kept++
+				continue
+			}
+			if !noAccess {
+				st.Regained++
+				if !c.Policy.DryRun {
+					if err := c.Projects.ClearMark(ctx, p.ID); err != nil {
+						return st, fmt.Errorf("clearing a mark: %w", err)
+					}
+				}
+				continue
+			}
+		}
 		switch {
-		case p.Mark == nil && now.Sub(act) >= c.Policy.InactiveAfter:
+		case p.Mark == nil && now.Sub(act) >= inactiveAfter:
 			st.Inactive++
 			if warned >= c.Policy.MaxWarnings {
 				st.Capped = true
 				continue
 			}
-			ok, err := c.warn(ctx, now, p, act, byID)
+			ok, err := c.warn(ctx, now, p, act, byID, inactiveAfter, deleteAfter)
 			if err != nil {
 				return st, err
 			}
 			if ok {
 				warned++
 				st.Warned++
+				if inactiveAfter != c.Policy.InactiveAfter || deleteAfter != c.Policy.DeleteAfter {
+					st.WarnedNoAccess++
+				}
 			} else {
 				st.WarnSkipped++
 			}
@@ -219,7 +251,7 @@ func (c *Cleanup) Run(ctx context.Context) (CleanupStats, error) {
 }
 
 // warn sends the one warning for p to its owner and writers and records it once the notification service took it; false when nobody could be named or (in a dry run) nothing was sent.
-func (c *Cleanup) warn(ctx context.Context, now time.Time, p Project, act time.Time, byID map[string]User) (bool, error) {
+func (c *Cleanup) warn(ctx context.Context, now time.Time, p Project, act time.Time, byID map[string]User, inactiveAfter, deleteAfter time.Duration) (bool, error) {
 	seen := map[string]bool{}
 	var rcpt []notify.Recipient
 	for _, id := range append([]string{p.OwnerID}, p.Writers...) {
@@ -233,10 +265,10 @@ func (c *Cleanup) warn(ctx context.Context, now time.Time, p Project, act time.T
 	if len(rcpt) == 0 || c.Policy.DryRun {
 		return c.Policy.DryRun && len(rcpt) > 0, nil
 	}
-	due := now.Add(c.Policy.DeleteAfter)
+	due := now.Add(deleteAfter)
 	// One key per inactive period: a duplicate after a crash between sending and marking is recognised, a new period after activity gets a new warning.
 	key := "overleaf-deletion:" + p.ID + ":" + strconv.FormatInt(act.UnixMilli(), 10)
-	months := int(math.Round(c.Policy.InactiveAfter.Hours() / 24 / 30))
+	months := int(math.Round(inactiveAfter.Hours() / 24 / 30))
 	if months < 1 {
 		months = 1
 	}
@@ -255,6 +287,55 @@ func (c *Cleanup) warn(ctx context.Context, now time.Time, p Project, act time.T
 		return false, fmt.Errorf("recording a warning: %w", err)
 	}
 	return true, nil
+}
+
+// shortPolicy says whether projects of owners without access have their own, shorter periods.
+func (c *Cleanup) shortPolicy() bool {
+	return c.Policy.NoAccessInactiveAfter > 0 && c.Policy.NoAccessInactiveAfter < c.Policy.InactiveAfter
+}
+
+// noAccessDeleteAfter is the time from a warning with the shorter periods to the deletion; the normal one when not set.
+func (c *Cleanup) noAccessDeleteAfter() time.Duration {
+	if c.Policy.NoAccessDeleteAfter > 0 {
+		return c.Policy.NoAccessDeleteAfter
+	}
+	return c.Policy.DeleteAfter
+}
+
+// ownerAccess asks once per pass and owner whether the owner has lost access. An owner whose account is gone has none; admins always have it; when the access route fails the answer is unknown and the normal periods apply.
+type ownerAccess struct {
+	c     *Cleanup
+	byID  map[string]User
+	known map[string]bool
+	fails map[string]bool
+}
+
+func (o *ownerAccess) noAccess(ctx context.Context, id string) (noAccess, known bool) {
+	if v, ok := o.known[id]; ok {
+		return v, true
+	}
+	if o.fails[id] {
+		return false, false
+	}
+	u, ok := o.byID[id]
+	switch {
+	case !ok:
+		o.known[id] = true
+	case u.IsAdmin:
+		o.known[id] = false
+	default:
+		lvl, err := o.c.Runner.level(ctx, u)
+		if err != nil {
+			if o.fails == nil {
+				o.fails = map[string]bool{}
+			}
+			o.fails[id] = true
+			o.c.Runner.Log.Warnw("cleanup: owner's access unknown, normal periods", "user", id, "error", err)
+			return false, false
+		}
+		o.known[id] = !lvl.Access
+	}
+	return o.known[id], true
 }
 
 // accounts deletes the accounts of people who no longer have access and own no project (trashed and deleted but restorable ones included); never admins. It stops at the first person whose access is unknown.

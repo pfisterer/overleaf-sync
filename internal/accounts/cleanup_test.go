@@ -356,3 +356,67 @@ func TestMetrics(t *testing.T) {
 		}
 	}
 }
+
+// u2 (c@x.de) has no access here: only group:kurs is granted.
+func shortEnv(t *testing.T, projects ...Project) *env {
+	t.Helper()
+	e := newEnv(t, osmgt.Static{Grants: []osmgt.Grant{{Tokens: []string{"group:kurs"}}}}, projects...)
+	e.c.Policy.NoAccessInactiveAfter, e.c.Policy.NoAccessDeleteAfter = 30*day, 30*day
+	return e
+}
+
+func ownedBy(p Project, owner string) Project {
+	p.OwnerID = owner
+	return p
+}
+
+func TestOwnerWithoutAccessHasShorterPeriods(t *testing.T) {
+	// p1: owner u1 has access, 31 days untouched: nothing. p2: owner u2 without access, 31 days: warned with 30 days to go. p3: owner account gone: also short.
+	e := shortEnv(t, project("p1", now.Add(-31*day)), ownedBy(project("p2", now.Add(-31*day)), "u2"), ownedBy(project("p3", now.Add(-29*day)), "gone"))
+	st := e.run(t)
+	if st.Warned != 1 || st.WarnedNoAccess != 1 || e.ps.find("p1").Mark != nil || e.ps.find("p3").Mark != nil {
+		t.Fatalf("%+v", st)
+	}
+	mk := e.ps.find("p2").Mark
+	if mk == nil || !mk.DueAt.Equal(now.Add(30*day)) || e.n.events[0].Data["inactive_months"] != 1 {
+		t.Fatalf("mark %+v data %+v", mk, e.n.events[0].Data)
+	}
+	e.now = now.Add(30 * day)
+	st = e.run(t)
+	if st.Deleted != 1 || len(e.ol.deleted) != 1 || e.ol.deleted[0] != "p2" {
+		t.Fatalf("%+v deleted %v", st, e.ol.deleted)
+	}
+	if e.ps.find("p3").Mark == nil {
+		t.Fatal("p3 of a deleted account not warned after 30 days")
+	}
+}
+
+func TestOwnerWithAccessAgainIsNotDeletedEarly(t *testing.T) {
+	e := shortEnv(t, ownedBy(project("p2", now.Add(-31*day)), "u2"))
+	e.run(t)
+	if e.ps.find("p2").Mark == nil {
+		t.Fatal("not warned")
+	}
+	// u2 gets access back before the due date: the short mark is cleared, nothing is deleted, the normal periods apply from then on.
+	e.c.Runner.Access = osmgt.Static{Grants: []osmgt.Grant{{Tokens: []string{"group:kurs"}}, {Tokens: []string{"user:c@x.de"}}}}
+	e.now = now.Add(30 * day)
+	st := e.run(t)
+	if st.Regained != 1 || st.Deleted != 0 || len(e.ol.deleted) != 0 || e.ps.find("p2").Mark != nil {
+		t.Fatalf("%+v deleted %v", st, e.ol.deleted)
+	}
+	// 61 days untouched with access: still below the normal 90 days.
+	e.now = now.Add(31 * day)
+	if st = e.run(t); st.Warned != 0 {
+		t.Fatalf("%+v", st)
+	}
+}
+
+func TestOwnerAccessUnknownKeepsNormalPeriods(t *testing.T) {
+	e := shortEnv(t, ownedBy(project("p2", now.Add(-31*day)), "u2"))
+	e.c.Runner.Access = osmgt.Static{Err: errors.New("down")}
+	// The account part then stops the pass with an error (as before); the project part must not have warned with the short periods.
+	st, _ := e.c.Run(context.Background())
+	if st.Warned != 0 || e.ps.find("p2").Mark != nil {
+		t.Fatalf("%+v", st)
+	}
+}
