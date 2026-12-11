@@ -1,7 +1,7 @@
 ## Stage 1: build
 # The build stage runs on the machine that builds (BUILDPLATFORM) and cross-compiles for the target; no cgo, so the binary is static.
 # Base images are pinned by tag and digest (the same as the other services of the platform); bump both on purpose.
-FROM --platform=$BUILDPLATFORM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24@sha256:b06f2e2c1335c73a9a528db388690cf5190e2d93d1352bfe962ddd2cfc21b968 AS builder
 ARG TARGETOS TARGETARCH
 
 RUN apk add --no-cache make
