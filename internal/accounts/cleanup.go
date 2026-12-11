@@ -272,10 +272,15 @@ func (c *Cleanup) warn(ctx context.Context, now time.Time, p Project, act time.T
 	if months < 1 {
 		months = 1
 	}
+	data := map[string]any{"delete_at": due.Format(time.RFC3339), "inactive_months": months, "inactive_days": int(math.Round(inactiveAfter.Hours() / 24))}
+	if inactiveAfter != c.Policy.InactiveAfter || deleteAfter != c.Policy.DeleteAfter {
+		// The shorter periods: the owner has no access any more, the text says so.
+		data["owner_no_access"] = true
+	}
 	outcome, err := c.Notify.Send(ctx, notify.Event{
 		Type: notify.TypeDeletionPending, Key: key, Class: "action", Recipients: rcpt, Due: &due,
 		Object: &notify.Object{Kind: "overleaf-project", ID: p.ID, Name: p.Name, URL: strings.TrimRight(c.Policy.ProjectURL, "/") + "/" + p.ID},
-		Data:   map[string]any{"delete_at": due.Format(time.RFC3339), "inactive_months": months},
+		Data:   data,
 	})
 	if err != nil {
 		return false, fmt.Errorf("sending a warning: %w", err)

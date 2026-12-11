@@ -179,7 +179,7 @@ func TestWarnOnceThenDeleteAfterTheSecondPeriod(t *testing.T) {
 	if ev.Type != notify.TypeDeletionPending || ev.Class != "action" || ev.Object.URL != "https://sharelatex.example/project/p1" || len(ev.Recipients) != 2 || ev.Recipients[0].User != "b@x.de" || ev.Recipients[1].User != "c@x.de" {
 		t.Fatalf("event %+v", ev)
 	}
-	if ev.Due == nil || !ev.Due.Equal(now.Add(90*day)) || ev.Data["delete_at"] == nil || ev.Data["inactive_months"] != 3 {
+	if ev.Due == nil || !ev.Due.Equal(now.Add(90*day)) || ev.Data["delete_at"] == nil || ev.Data["inactive_months"] != 3 || ev.Data["owner_no_access"] != nil {
 		t.Fatalf("due/data %+v %+v", ev.Due, ev.Data)
 	}
 	mk := e.ps.find("p1").Mark
@@ -378,7 +378,7 @@ func TestOwnerWithoutAccessHasShorterPeriods(t *testing.T) {
 		t.Fatalf("%+v", st)
 	}
 	mk := e.ps.find("p2").Mark
-	if mk == nil || !mk.DueAt.Equal(now.Add(30*day)) || e.n.events[0].Data["inactive_months"] != 1 {
+	if mk == nil || !mk.DueAt.Equal(now.Add(30*day)) || e.n.events[0].Data["inactive_months"] != 1 || e.n.events[0].Data["inactive_days"] != 30 || e.n.events[0].Data["owner_no_access"] != true {
 		t.Fatalf("mark %+v data %+v", mk, e.n.events[0].Data)
 	}
 	e.now = now.Add(30 * day)
